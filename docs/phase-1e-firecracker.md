@@ -142,10 +142,54 @@ no network) with three drives.
 for, and both delivery paths work: a one-time secret drive for the runner's registration
 and a scratch disk for the workspace. What remains is the image itself.
 
+## Step 5: the runner image ([`build-runner-image.sh`](../controller/firecracker/build-runner-image.sh), [`runnerpool-fc-runner`](../controller/firecracker/runnerpool-fc-runner))
+
+**The image** is built from the CI container image `gh-runner-omnilink:2.339.0` itself, so
+the microVM and the container workers run exactly the same toolchain.
+
+- **Build:** `podman export` as the worker user, unpack as root with numeric owners, add
+  two init stages, then `mkfs.ext4 -d`.
+- **Time and size:** 46–49 s (20–23 s of it the export) at `nice 19` / `ionice` idle
+  priority, giving a 1,723 MiB image. Its SHA-256 is recorded on each build.
+
+**Guest boot:**
+
+1. **Stage 1** mounts the per-VM scratch disk and builds an overlay with the read-only
+   image as the lower layer and the scratch disk as the upper. It then uses
+   **`pivot_root`** into that overlay.
+2. **Stage 2** mounts `/sys`, cgroup2, `/dev/pts`, a 512 MiB `/dev/shm` (for Chromium) and
+   `/tmp`. It reads the one-time secret drive, copies the runner template, drops to the
+   image's `runner` user (uid 2001) with no-new-privileges, and starts
+   `Runner.Listener run` with the JIT config in its environment, never on a command line.
+   With the secret `TEST`, it runs checks instead of registering.
+
+**Launcher:** `runnerpool-fc-runner test|jit VCPU MEM SCRATCH_GIB`. It sets up the same
+per-VM namespace, uplink and jailer as step 2, plus three drives: the image (read-only), a
+secret drive (read-only, shredded after exit) and a sparse scratch disk (destroyed after
+exit).
+
+**Test** (1 vCPU, 1 GiB, 4 GiB scratch), run 16:23:03–16:27:26 UTC during w2-matrix at idle
+priority, including two image builds:
+
+| Check | First image | After the fix |
+|---|---|---|
+| Stage 2 reached | 1.00 s | 1.20 s |
+| uid as `runner` | 2001 | 2001 |
+| **bubblewrap** `--unshare-all --ro-bind / / true` | **failed**: "No permissions to create new namespace" | **ok** |
+| prlimit / Python / runner | present / 3.12.3 / 2.339.0 | same |
+| HTTPS api.github.com (filtered uplink) | 200 | 200 |
+| 200 MiB write as `runner`, fsync | 72.6 MB/s | 98.6 MB/s |
+| Total / cleanup | 18.1 s / clean | 18.8 s / clean |
+
+**The bubblewrap failure** came from stage 1 entering the overlay with a bare `chroot`.
+The kernel refuses to create a user namespace for a process whose root is not the root of
+its mount namespace. Step 4's probe ran without a chroot, so it passed. `pivot_root` fixed
+it.
+
 ## Not done yet
 
-1. **A runner inside the VM:** a guest image with the Actions runner and the CI
-   dependencies (Python 3.12–3.14, Node 22, bubblewrap, Chromium libraries). The job's
-   workspace and caches must fit the VM's disk.
+1. **One real OmniLink job in a microVM** (`jit` mode, about 3 vCPU and 5 GiB, 20 GiB
+   scratch), compared with a container worker. This also needs a controller hook so that
+   `autoscale` can start microVM workers.
 2. **A fair CPU and disk comparison** (same binary, several runs, idle host), then one
    real OmniLink job in a microVM measured against a container worker.
