@@ -26,8 +26,11 @@ if ($Action -eq 'start') {
   "started: Windows sampler, WSL sampler, autoscale max=$Workers (tag $Tag)"
 } else {
   if (-not $RunId) { throw '-RunId is required for stop' }
+  # The autoscaler may already have exited after its idle timeout; systemctl's "not loaded"
+  # message must not abort the stop (PowerShell 5.1 turns native stderr into errors).
+  $ErrorActionPreference = 'Continue'
   New-Item -ItemType File -Force $stop | Out-Null
-  & wsl.exe -d $Distro -u root -e systemctl stop "rp-autoscale-$Tag.service" 2>$null
+  & wsl.exe -d $Distro -u root -e sh -c "systemctl stop rp-autoscale-$Tag.service 2>/dev/null; true"
   Invoke-RunnerPool reap | Out-Null
   Invoke-RunnerPool sample-stop $Tag
   Start-Sleep 6
