@@ -95,15 +95,38 @@ so the design avoids it.
   that ran at the same time left one jail directory and one cgroup behind, which were
   removed by hand. The namespace PID now comes from a file written inside the namespace.
 
+## Step 3: jailed process checked from outside; two VMs at once
+
+Run 2026-12-16 16:08:47–16:09:08 UTC, during the w2-matrix benchmark. Two probes were
+started at the same moment, and both running Firecracker processes were inspected from the
+host.
+
+| | VM 1 | VM 2 |
+|---|---|---|
+| uid / gid | 2003 / 2003 | 2003 / 2003 |
+| Effective capabilities | none (CapEff 0) | none |
+| NoNewPrivs | 1 | 1 |
+| Seccomp | mode 2 (filter), 1 filter installed | same |
+| Root | `/` inside its own mount namespace (the jailer pivots into the jail) | same |
+| cgroup | its own `runnerpool-vm/<id>`: cpu.max 1 CPU, memory.max 640 MiB | its own, same limits |
+| Network namespace | separate | separate (different inode) |
+| PID namespace | its own, not the host's | its own |
+
+Both VMs use the same internal addresses (172.30.0.0/30) in separate namespaces, with no
+collision. Each one's uplink was ready in 32–39 ms and its first public connection came
+0.04–0.05 s after init. In each: public hosts and github.com were reachable; the LAN
+gateway, Tailscale, slirp's host gateway and this host's address were blocked. Both
+exited 0 in about 20.3 s. The host egress counters doubled, so both VMs' blocked attempts
+were caught on the host. Each probe removed only its own resources: afterwards there were
+0 jail directories, 0 cgroups, 0 `rp-vm` processes and 0 Firecracker processes.
+
+The bounding capability set (CapBnd) stays full. With CapEff at 0 and NoNewPrivs set, the
+process cannot regain capabilities. Dropping CapBnd too would be extra hardening.
+
 ## Not done yet
 
-1. **Seccomp under the jailer:** confirm that Firecracker's default seccomp filters are
-   active in the jailed run (they are by default; not yet checked from outside).
-2. **One namespace per concurrent VM:** each VM uses the same addresses (172.30.0.0/30)
-   inside its own namespace, so they do not collide. Several VMs at once have not been
-   tested.
-3. **A runner inside the VM:** a guest image with the Actions runner and the CI
+1. **A runner inside the VM:** a guest image with the Actions runner and the CI
    dependencies (Python 3.12–3.14, Node 22, bubblewrap, Chromium libraries). The job's
    workspace and caches must fit the VM's disk.
-4. **A fair CPU and disk comparison** (same binary, several runs, idle host), then one
+2. **A fair CPU and disk comparison** (same binary, several runs, idle host), then one
    real OmniLink job in a microVM measured against a container worker.
