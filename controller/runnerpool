@@ -136,12 +136,12 @@ case "${1:-}" in
       read -r b1 i1 < <(cpu); read -r r1 w1 < <(dsk); p1=$(pcpu); t1=$(date +%s.%N)
       dt=$(echo "$t1 - $t0" | bc -l)
       awk -v b0=$b0 -v i0=$i0 -v b1=$b1 -v i1=$i1 -v r0=$r0 -v w0=$w0 -v r1=$r1 -v w1=$w1 -v p0=$p0 -v p1=$p1 -v dt=$dt \
-          -v ts="$(date -u +%FT%TZ)" -v load="$(cut -d' ' -f1 /proc/loadavg)" \
+          -v ts="$(date -u +%FT%TZ)" -v ld="$(cut -d' ' -f1 /proc/loadavg)" \
           -v pm="$(cat $pool/memory.current 2>/dev/null || echo 0)" -v gm="$(cat $prod/memory.current 2>/dev/null || echo 0)" \
           -v wk="$(units | wc -l)" '
         /^MemTotal/{mt=$2} /^MemAvailable/{ma=$2} /^SwapTotal/{st=$2} /^SwapFree/{sf=$2}
         END { db=b1-b0; di=i1-i0; busy=(db+di)>0 ? 100*db/(db+di) : 0
-              printf "%s,%.1f,%s,%d,%d,%d,%.0f,%.0f,%.1f,%d,%d,%d\n", ts, busy, load, (mt-ma)/1024, ma/1024, (st-sf)/1024,
+              printf "%s,%.1f,%s,%d,%d,%d,%.0f,%.0f,%.1f,%d,%d,%d\n", ts, busy, ld, (mt-ma)/1024, ma/1024, (st-sf)/1024,
                 (r1-r0)/2/dt, (w1-w0)/2/dt, (p1-p0)/10000/dt, pm/1048576, gm/1048576, wk }' /proc/meminfo >> "$out"
       b0=$b1; i0=$i1; r0=$r1; w0=$w1; p0=$p1; t0=$t1
     done ;;
