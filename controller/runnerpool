@@ -1,0 +1,146 @@
+#!/bin/bash
+# runnerpool — Phase 1B controller for ephemeral just-in-time (JIT) GitHub Actions workers.
+#
+#   runnerpool spawn N          start N single-use workers now (capped by MAX)
+#   runnerpool autoscale MAX [IDLE_EXIT_S]
+#                               keep up to MAX workers while jobs for LABEL are queued;
+#                               single-use workers are replaced as they finish; exits
+#                               (and reaps) after IDLE_EXIT_S seconds with no work (default 300)
+#   runnerpool status           local workers and the repo's LABEL runners
+#   runnerpool reap             stop local workers, delete idle rp-w-* registrations
+#   runnerpool selftest         one unregistered container: isolation checks (no token)
+#
+# Repository-independent: REPO and LABEL come from /etc/runnerpool/runnerpool.conf.
+# Workers carry LABEL only (no self-hosted/linux/x64 defaults), so only workflows that
+# ask for LABEL can reach them. The token (/etc/runnerpool/github.token, root 0400) is
+# used only for runner registration and read-only job queries; it is never printed.
+# Events (spawn, online, exit, cleanup) go to /var/log/runnerpool/events.log.
+set -euo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+CONF=/etc/runnerpool/runnerpool.conf
+[ -r "$CONF" ] && . "$CONF"
+: "${REPO:?set REPO=owner/name in $CONF}"; : "${LABEL:=runnerpool-exp}"; : "${MAX:=4}"
+U=rp-worker; UID_=2002
+IMAGE=${IMAGE:-localhost/gh-runner-omnilink:2.339.0}
+TOKEN_FILE=/etc/runnerpool/github.token
+LOG=/var/log/runnerpool/events.log
+OPTS=(--network slirp4netns:allow_host_loopback=false,enable_ipv6=false --dns 1.1.1.1 --dns 8.8.8.8
+      --cpus=3 --memory=5g --memory-swap=5g --pids-limit=768 --shm-size=512m
+      --init --stop-signal=SIGINT --cap-drop=all --security-opt=no-new-privileges --security-opt=unmask=/proc/*
+      --security-opt=seccomp=/etc/gh-runner/omnilink-seccomp.json)
+
+install -d -m 755 /var/log/runnerpool
+ev() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" "$*" >> "$LOG"; }
+gh() { # gh METHOD PATH [JSON]
+  [ -r "$TOKEN_FILE" ] || { echo "no token at $TOKEN_FILE" >&2; exit 2; }
+  curl -fsS -X "$1" "https://api.github.com/repos/$REPO$2" \
+    -H "Authorization: Bearer $(cat "$TOKEN_FILE")" -H "Accept: application/vnd.github+json" \
+    -H "X-GitHub-Api-Version: 2022-11-28" ${3:+-d "$3"}
+}
+asu() { runuser -u $U -- env XDG_RUNTIME_DIR=/run/user/$UID_ HOME=/home/$U "$@"; }
+units() { systemctl list-units --plain --no-legend 'rp-w-*.service' | awk '$3=="active"{print $1}'; }
+running() { units | wc -l; }
+runners_json() { gh GET "/actions/runners?per_page=100"; }
+
+spawn_one() {
+  local name="rp-w-$(date +%H%M%S)-$RANDOM" t0; t0=$(date +%s.%N)
+  local body; body=$(jq -nc --arg n "$name" --arg l "$LABEL" '{name:$n, runner_group_id:1, labels:[$l], work_folder:"_work"}')
+  local jit; jit=$(gh POST /actions/runners/generate-jitconfig "$body" | jq -r .encoded_jit_config)
+  [ -n "$jit" ] && [ "$jit" != null ] || { echo "JIT config failed for $name" >&2; ev "spawn-failed $name"; return 1; }
+  install -d -m 700 -o $U -g $U /run/runnerpool
+  local envf=/run/runnerpool/$name.env
+  # The runner reads ACTIONS_RUNNER_INPUT_JITCONFIG itself: the credential never appears in a
+  # command line (readable by every local user), only in this 0600 file and the process environment.
+  ( umask 077; printf 'ACTIONS_RUNNER_INPUT_JITCONFIG=%s\n' "$jit" > "$envf" ); chown $U:$U "$envf"
+  systemd-run --quiet --unit="$name" --slice=runnerpool.slice --uid=$U --gid=$U \
+    -p Delegate=yes -p Requires=user@$UID_.service -p After=user@$UID_.service -p TimeoutStopSec=90 \
+    -p "ExecStopPost=+/usr/local/sbin/runnerpool _after $name" \
+    --setenv=XDG_RUNTIME_DIR=/run/user/$UID_ --setenv=HOME=/home/$U --working-directory=/home/$U \
+    podman run --rm --name "$name" --env-file "$envf" "${OPTS[@]}" "$IMAGE" \
+      /bin/bash -c 'cp -a /opt/runner-template/. /runner/ && exec ./bin/Runner.Listener run'
+  # Runner.Listener is started directly (not via run.sh/run-helper.sh), so podman-init's
+  # SIGINT reaches it and an idle worker deregisters and exits gracefully.
+  for _ in $(seq 30); do asu podman container exists "$name" 2>/dev/null && break; sleep 1; done
+  rm -f "$envf"
+  ev "spawned $name"
+  # Provisioning time (request -> GitHub lists the runner online), timed by its own unit so it
+  # outlives this command.
+  systemd-run --quiet --unit="rp-await-$name" --collect /usr/local/sbin/runnerpool _await "$name" "$t0"
+  echo "started $name"
+}
+
+queued_jobs() { # jobs waiting for LABEL across the repo's queued/in-progress runs
+  local n=0 id
+  for s in queued in_progress; do
+    for id in $(gh GET "/actions/runs?status=$s&per_page=50" | jq -r '.workflow_runs[].id'); do
+      n=$((n + $(gh GET "/actions/runs/$id/jobs?filter=latest&per_page=100" |
+        jq --arg l "$LABEL" '[.jobs[] | select(.status=="queued" and any(.labels[]; .==$l))] | length')))
+    done
+  done
+  echo $n
+}
+
+case "${1:-}" in
+  spawn)
+    n=${2:-1}; have=$(running)
+    [ $((n + have)) -le "$MAX" ] || { echo "refusing: $have running + $n > max $MAX" >&2; exit 1; }
+    systemctl start user@$UID_.service runnerpool-egress.service
+    for _ in $(seq "$n"); do spawn_one; done ;;
+  autoscale)
+    want=${2:?max workers}; idle_exit=${3:-300}
+    [ "$want" -le "$MAX" ] || { echo "max is $MAX" >&2; exit 1; }
+    systemctl start user@$UID_.service runnerpool-egress.service
+    ev "autoscale start max=$want idle_exit=$idle_exit"; last=$(date +%s)
+    while :; do
+      q=$(queued_jobs); r=$(runners_json)
+      idle=$(jq '[.runners[] | select((.name|startswith("rp-w-")) and .status=="online" and (.busy|not))] | length' <<<"$r")
+      busy=$(jq '[.runners[] | select((.name|startswith("rp-w-")) and .busy)] | length' <<<"$r")
+      act=$(running); add=$(( q - idle )); room=$(( want - act )); [ $add -gt $room ] && add=$room
+      [ $add -gt 0 ] && { ev "autoscale queued=$q idle=$idle busy=$busy active=$act add=$add"; for _ in $(seq $add); do spawn_one >/dev/null || true; done; }
+      [ $((q + busy)) -gt 0 ] && last=$(date +%s)
+      if [ $(( $(date +%s) - last )) -ge "$idle_exit" ]; then ev "autoscale idle; reaping"; "$0" reap; ev "autoscale stop"; exit 0; fi
+      sleep 10
+    done ;;
+  _await)
+    name=$2; t0=$3
+    for _ in $(seq 60); do
+      if runners_json | jq -e --arg n "$name" '.runners[] | select(.name==$n and .status=="online")' >/dev/null 2>&1; then
+        ev "online $name provision_s=$(echo "$(date +%s.%N) - $t0" | bc)"; exit 0; fi; sleep 2; done
+    ev "online-timeout $name" ;;
+  _after) # ExecStopPost of a worker unit: record the exit, verify cleanup
+    name=$2; t0=$(date +%s.%N)
+    for _ in $(seq 30); do asu podman container exists "$name" 2>/dev/null || break; sleep 1; done
+    left=no; asu podman container exists "$name" 2>/dev/null && left=CONTAINER-LEFT
+    envf=no; [ -e "/run/runnerpool/$name.env" ] && { rm -f "/run/runnerpool/$name.env"; envf=REMOVED-LEFTOVER; }
+    ev "exited $name result=${SERVICE_RESULT:-?} code=${EXIT_CODE:-?}/${EXIT_STATUS:-?} cleanup_s=$(echo "$(date +%s.%N) - $t0" | bc) container=$left envfile=$envf" ;;
+  status)
+    echo "local workers:"; systemctl list-units --plain --no-legend 'rp-w-*.service' || true
+    asu podman ps --format '  {{.Names}} {{.Status}}' 2>/dev/null || true
+    if [ -r "$TOKEN_FILE" ]; then
+      echo "registered $LABEL runners:"
+      runners_json | jq -r --arg l "$LABEL" \
+        '.runners[] | select(any(.labels[]; .name==$l)) | "  \(.name) \(.status) busy=\(.busy) labels=\([.labels[].name]|join(","))"'
+    fi ;;
+  reap)
+    for u in $(systemctl list-units --plain --no-legend 'rp-w-*.service' | awk '{print $1}'); do
+      asu podman stop -t 20 "${u%.service}" >/dev/null 2>&1 || true; systemctl stop "$u" || true; done
+    systemctl reset-failed 'rp-w-*' 2>/dev/null || true
+    if [ -r "$TOKEN_FILE" ]; then
+      runners_json | jq -r '.runners[] | select((.name|startswith("rp-w-")) and (.busy|not)) | .id' |
+        while read -r id; do gh DELETE "/actions/runners/$id" >/dev/null && echo "deleted runner $id" && ev "deregistered $id"; done
+    fi ;;
+  selftest)
+    systemctl start user@$UID_.service runnerpool-egress.service
+    systemd-run --quiet --wait --pipe --slice=runnerpool.slice --uid=$U --gid=$U -p Delegate=yes \
+      --setenv=XDG_RUNTIME_DIR=/run/user/$UID_ --setenv=HOME=/home/$U --working-directory=/home/$U \
+      podman run --rm --name rp-selftest "${OPTS[@]}" "$IMAGE" /bin/bash -c '
+        cp -a /opt/runner-template/. /runner/ && echo "runner copy: $(ls /runner | wc -l) entries, $(./bin/Runner.Listener --version)"
+        echo "uid inside: $(id -u)  caps: $(grep CapEff /proc/self/status | cut -f2)  nnp: $(grep NoNewPrivs /proc/self/status | cut -f2)"
+        echo "cpu quota: $(cat /sys/fs/cgroup/cpu.max 2>/dev/null)  mem max: $(cat /sys/fs/cgroup/memory.max 2>/dev/null)"
+        t() { if curl -s -m 5 -o /dev/null "$2"; then echo "  $1: reachable"; else echo "  $1: blocked"; fi; }
+        echo "egress:"; t "api.github.com (should be reachable)" https://api.github.com
+        t "LAN 192.168.1.1 (should be blocked)" http://192.168.1.1
+        t "Tailscale 100.100.100.100 (should be blocked)" http://100.100.100.100
+        t "host gateway 10.0.2.2 (should be blocked)" http://10.0.2.2' 2>&1 | grep -v level=warning ;;
+  *) sed -n '2,19p' "$0"; exit 1 ;;
+esac

@@ -1,0 +1,5 @@
+# /etc/runnerpool/runnerpool.conf — the controller is repository-independent: the workload
+# repository and the dedicated label are set here, not in the code.
+REPO=owner/repo
+LABEL=runnerpool-exp
+MAX=4
