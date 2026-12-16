@@ -1,0 +1,77 @@
+#!/bin/bash
+# RunnerPool Phase 1E step 4: guest-side capabilities a CI job needs, under the jailer.
+# - secret drive: a one-time read-only raw drive carrying a (dummy) registration secret;
+#   the guest reads it, the host shreds it after the VM exits. The secret never appears on
+#   the kernel command line or in the VM's config file.
+# - scratch drive: a per-VM writable ext4 disk for the job workspace (rootfs stays read-only).
+# - guest kernel features: unprivileged user namespaces for a non-root user (bubblewrap),
+#   cgroup v2, overlayfs, seccomp.
+# No network. Log: /var/log/runnerpool/fc-probe.log
+set -uo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+FCDIR=/opt/runnerpool/firecracker/v1.18.0; IMG=/var/lib/runnerpool/vm/images
+JAIL=/srv/runnerpool-jail; ID=rpvm-cap-$(date +%H%M%S)-$$; LOG=/var/log/runnerpool/fc-probe.log
+ev() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" "$*" | tee -a $LOG; }
+
+P=$IMG/rootfs-cap.ext4
+if [ ! -f "$P" ]; then
+  cp --sparse=always "$IMG/rootfs-base.ext4" "$P.tmp"; M=$(mktemp -d); mount -o loop "$P.tmp" "$M"
+  mkdir -p "$M/work" "$M/run/secret"
+  cat > "$M/sbin/rp-capinit" <<'EOF'
+#!/bin/bash
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev 2>/dev/null
+mount -t tmpfs -o mode=0755 tmpfs /run; mkdir -p /run/secret
+mount -t cgroup2 cgroup2 /sys/fs/cgroup 2>/dev/null
+echo "RP-CAP kernel=$(uname -r) drives=$(ls /sys/block | tr '\n' ' ')"
+# Secret drive (vdb): raw bytes, NUL-padded; copy to tmpfs, never to disk.
+s=$(tr -d '\0' < /dev/vdb); printf %s "$s" > /run/secret/jit; chmod 600 /run/secret/jit
+echo "RP-CAP secret: read $(wc -c < /run/secret/jit) bytes, sha256 prefix $(sha256sum /run/secret/jit | cut -c1-12), drive read-only=$(cat /sys/block/vdb/ro)"
+# Scratch drive (vdc): writable workspace.
+mount -o nodev,nosuid /dev/vdc /work && dd if=/dev/zero of=/work/probe bs=1M count=256 conv=fsync status=none &&
+  echo "RP-CAP scratch: mounted rw, wrote 256 MiB, free $(df -h /work | awk 'NR==2{print $4}'), rootfs ro=$(awk '$2=="/"{print $4}' /proc/mounts | cut -d, -f1)"
+# Kernel features for CI.
+u=$(setpriv --reuid=65534 --regid=65534 --clear-groups unshare --user --map-root-user --mount --pid --fork sh -c 'id -u' 2>&1)
+echo "RP-CAP unprivileged userns (as nobody, mount+pid ns): ${u:-failed}  max_user_namespaces=$(cat /proc/sys/user/max_user_namespaces)"
+echo "RP-CAP cgroup2 controllers: $(cat /sys/fs/cgroup/cgroup.controllers 2>/dev/null || echo none)"
+mkdir -p /run/ov/{l,u,w,m}; mount -t overlay overlay -o lowerdir=/run/ov/l,upperdir=/run/ov/u,workdir=/run/ov/w /run/ov/m 2>/dev/null && echo "RP-CAP overlayfs: ok" || echo "RP-CAP overlayfs: unavailable"
+echo "RP-CAP seccomp: $(grep -c seccomp /proc/self/status) status lines, mode=$(awk '/^Seccomp:/{print $2}' /proc/self/status), actions_avail=$(cat /proc/sys/kernel/seccomp/actions_avail 2>/dev/null | wc -w)"
+echo "RP-CAP mem=$(awk '/MemTotal/{print $2" kB"}' /proc/meminfo) nproc=$(nproc)"
+echo "RP-DONE uptime_s=$(cut -d' ' -f1 /proc/uptime)"
+umount /work; sync; reboot -f
+EOF
+  chmod 755 "$M/sbin/rp-capinit"; umount "$M"; rmdir "$M"; mv "$P.tmp" "$P"; chown rp-vm:rp-vm "$P"
+fi
+
+R=$JAIL/firecracker/$ID/root; mkdir -p "$R"
+ln "$IMG/$(readlink $IMG/vmlinux)" "$R/vmlinux"; ln "$P" "$R/rootfs.ext4"
+# One-time secret drive (dummy value here), NUL-padded to 4 KiB; its hash is logged for comparison.
+SECRET=$(head -c 48 /dev/urandom | base64 -w0)
+( umask 077; printf %s "$SECRET" > "$R/secret.img"; truncate -s 4096 "$R/secret.img" )
+ev "$ID dummy secret sha256 prefix $(printf %s "$SECRET" | sha256sum | cut -c1-12)"; unset SECRET
+# Per-VM scratch disk (sparse, 2 GiB).
+truncate -s 2G "$R/scratch.ext4"; mkfs.ext4 -q -L rp-scratch "$R/scratch.ext4"
+cat > "$R/vm.json" <<'EOF'
+{ "boot-source": { "kernel_image_path": "/vmlinux",
+    "boot_args": "console=ttyS0 reboot=k panic=1 pci=off ro init=/sbin/rp-capinit" },
+  "drives": [
+    { "drive_id": "rootfs",  "path_on_host": "/rootfs.ext4",  "is_root_device": true,  "is_read_only": true },
+    { "drive_id": "secret",  "path_on_host": "/secret.img",   "is_root_device": false, "is_read_only": true },
+    { "drive_id": "scratch", "path_on_host": "/scratch.ext4", "is_root_device": false, "is_read_only": false } ],
+  "machine-config": { "vcpu_count": 1, "mem_size_mib": 512 } }
+EOF
+chown -R 2003:2003 "$R"
+grep -q -- "$(head -c 20 "$R/secret.img" | tr -d '\0')" "$R/vm.json" && ev "$ID WARNING secret found in vm.json"
+ev "$ID start (jailer, uid 2003, no network, drives: rootfs ro, secret ro, scratch rw 2 GiB)"
+s=$(date +%s%N)
+out=$(timeout 120 "$FCDIR/jailer" --id "$ID" --exec-file "$FCDIR/firecracker" --uid 2003 --gid 2003 \
+  --chroot-base-dir "$JAIL" --new-pid-ns --cgroup-version 2 --parent-cgroup runnerpool-vm \
+  --cgroup cpu.max="100000 100000" --cgroup memory.max=671088640 \
+  -- --no-api --config-file /vm.json --level Error 2>&1)
+rc=$?; e=$(date +%s%N)
+ev "$ID exit=$rc wall_ms=$(( (e - s) / 1000000 ))"
+echo "$out" | grep -E '^RP-' | while read -r l; do ev "$ID $l"; done
+[ $rc -ne 0 ] && echo "$out" | tail -15 | while read -r l; do ev "$ID err: $l"; done
+# Destroy the secret drive first, then the rest of the jail.
+shred -u "$R/secret.img" && ev "$ID secret drive shredded"
+rm -rf "$JAIL/firecracker/$ID"; rmdir /sys/fs/cgroup/runnerpool-vm/$ID 2>/dev/null
+ev "$ID cleanup jail=$([ -e "$JAIL/firecracker/$ID" ] && echo 1 || echo 0) cgroup=$([ -e /sys/fs/cgroup/runnerpool-vm/$ID ] && echo 1 || echo 0)"
