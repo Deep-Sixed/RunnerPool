@@ -123,6 +123,25 @@ were caught on the host. Each probe removed only its own resources: afterwards t
 The bounding capability set (CapBnd) stays full. With CapEff at 0 and NoNewPrivs set, the
 process cannot regain capabilities. Dropping CapBnd too would be extra hardening.
 
+## Step 4: what a CI job needs from the guest ([`controller/firecracker/runnerpool-fc-capprobe`](../controller/firecracker/runnerpool-fc-capprobe))
+
+Run 2026-12-16 16:18:07–16:18:13 UTC, during w2-matrix: one jailed VM (1 vCPU, 512 MiB,
+no network) with three drives.
+
+| Check | Result |
+|---|---|
+| **Secret drive** (`vdb`, raw, read-only) | The guest read 64 bytes; their hash matched what the host wrote (`81c00ceb81e7…`); the kernel reported the drive as read-only. The guest kept the secret only in tmpfs. The host shredded the drive file after the VM exited. The secret was not in the VM's config file and never on the kernel command line |
+| **Scratch disk** (`vdc`, 2 GiB sparse ext4, per VM) | Mounted read-write (nodev, nosuid) at `/work`; 256 MiB written and synced; 1.6 GB free. The root filesystem stayed read-only |
+| **Unprivileged user namespaces** | As `nobody`, `unshare --user --map-root-user --mount --pid` succeeded (uid 0 inside); `max_user_namespaces=1911`. This is what bubblewrap and OmniLink's sandbox tests need |
+| **cgroup v2** | cpuset, cpu, io, memory, hugetlb, pids |
+| **overlayfs** | works |
+| **seccomp** | the kernel supports filters (8 actions available) |
+| VM | exit 0 after 6.2 s; jail and cgroup removed |
+
+**Conclusion:** the CI guest kernel (6.1.102) has the features the OmniLink suite checks
+for, and both delivery paths work: a one-time secret drive for the runner's registration
+and a scratch disk for the workspace. What remains is the image itself.
+
 ## Not done yet
 
 1. **A runner inside the VM:** a guest image with the Actions runner and the CI
