@@ -136,5 +136,42 @@ to change repository contents.
 - **Outcome:** failed jobs, plus a check for any container, registration file or GitHub
   registration left behind.
 
-Still to build before the first run: the metrics sampler (WSL and Windows) and a
-results template.
+### Metrics tooling: built and validated (2026-12-16)
+
+- **`runnerpool sample` / `sample-stop`:** writes a sample every 5 s inside the WSL VM.
+  Columns: CPU busy %, load, RAM used and available, swap, disk read/write KB/s, CPU and
+  memory of all test workers (read from `user@2002.service`), production-runner memory
+  (from `user@2001.service`), and the worker count.
+- **`windows/runnerpool-winsample.ps1`:** writes a sample every 5 s on Windows, using
+  performance counters (no admin rights). Columns: hottest thermal zone (°C), lowest
+  `% Passive Limit` (below 100 means throttling), `% Processor Performance`, frequency,
+  utility, and whether the laptop is on AC power.
+- **`runnerpool report TAG RUN_ID`:**
+  - from the Actions API: each job's runner, queue time, duration and conclusion, and
+    the run's wall time;
+  - from the samples: the mean and peak of every metric;
+  - from `events.log`: workers spawned, provisioning times, exits (graceful or forced),
+    cleanup time and leftovers;
+  - a final check for worker containers, registration files and GitHub registrations
+    left behind.
+- **`windows/runnerpool-bench.ps1 start|stop`:** wraps one benchmark. `start` launches
+  both samplers and the autoscaler; `stop` ends them and prints the report and the
+  thermal summary.
+
+**Token permissions:** Administration (read and write), Actions (read-only) and Metadata
+(read-only), on the validation repository only.
+
+**Validation** (one test worker, no workflow run):
+
+| Check | Result |
+|---|---|
+| Permissions | runner management, workflow discovery, run discovery and job discovery all returned 200 |
+| Autoscale | 0 queued `runnerpool-exp` jobs, so it started no workers, cleaned up and exited after its 30 s idle limit |
+| Lifecycle in the report | 1 spawned, provisioned in 7.8 s, 1 graceful exit, cleanup 0.10 s, 0 leftovers |
+| Residue check | 0 containers, 0 registration files, 0 GitHub registrations |
+
+**The bottleneck, measured.** During validation, 20 production jobs were queued behind
+the single busy production runner. One completed job had waited **20,181 s (5.6 h)** in
+the queue, and another was still waiting after 28,196 s (7.8 h). The other production
+runner, on another machine, was online and idle, probably because it lacks the
+production label.
