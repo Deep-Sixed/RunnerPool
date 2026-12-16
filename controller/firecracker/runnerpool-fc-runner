@@ -25,12 +25,17 @@ case "$MODE" in
 esac
 R=$JAIL/firecracker/$ID/root; NSPID=; SLPID=; FCPID=; STOPPED=
 
+CG=/sys/fs/cgroup/runnerpool-vm/$ID
+cg_live() { [ -e "$CG/cgroup.events" ] && grep -q '^populated 1' "$CG/cgroup.events"; }
 cleanup() {
   trap - EXIT TERM INT
-  if [ -n "$FCPID" ] && kill -0 "$FCPID" 2>/dev/null; then
-    kill -TERM "$FCPID" 2>/dev/null
-    for _ in $(seq 20); do kill -0 "$FCPID" 2>/dev/null || break; sleep 0.25; done
-    kill -KILL "$FCPID" 2>/dev/null
+  # Stop the VM through its cgroup, not a PID: Firecracker's parent is the jailer, so a PID
+  # check can see a zombie as alive. SIGTERM every process in the cgroup, wait until the
+  # kernel reports it empty, and use cgroup.kill as the last resort.
+  if cg_live; then
+    while read -r p; do [ "$p" -gt 1 ] && kill -TERM "$p" 2>/dev/null; done < "$CG/cgroup.procs"
+    for _ in $(seq 20); do cg_live || break; sleep 0.25; done
+    cg_live && { echo 1 > "$CG/cgroup.kill"; for _ in $(seq 20); do cg_live || break; sleep 0.1; done; }
   fi
   [ -f "$R/serial.log" ] && grep -aE '^RP-' "$R/serial.log" | tr -d '\r' | while read -r l; do ev "$ID $l"; done
   [ -e "$R/secret.img" ] && shred -u "$R/secret.img"
@@ -99,12 +104,11 @@ s=$(date +%s%N)
   --cgroup memory.max=$(( (MEM + 128) * 1048576 )) \
   -- --no-api --config-file /vm.json --level Error > "$R/serial.log" 2>&1 &
 JPID=$!
-CG=/sys/fs/cgroup/runnerpool-vm/$ID
 for _ in $(seq 100); do   # up to 5 s for the PID file (or the VM's cgroup) to show Firecracker
   FCPID=$(cat "$R/firecracker.pid" 2>/dev/null || head -1 "$CG/cgroup.procs" 2>/dev/null)
   [ -n "$FCPID" ] && break; sleep 0.05
 done
 [ -n "$FCPID" ] || { wait "$JPID"; ev "$ID jailer failed rc=$?: $(tail -5 "$R/serial.log" | tr '\n' ' ')"; exit 1; }
 # Wait for the VM (bounded by 1 h); `sleep & wait` keeps signals responsive.
-for _ in $(seq 7200); do kill -0 "$FCPID" 2>/dev/null || break; sleep 0.5 & wait $!; done
+for _ in $(seq 7200); do cg_live || break; sleep 0.5 & wait $!; done
 ev "$ID vm exited wall_ms=$(( ($(date +%s%N) - s) / 1000000 ))"
