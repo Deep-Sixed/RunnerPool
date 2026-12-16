@@ -87,7 +87,9 @@ spawn_vm_one() { # a single-use microVM worker (Phase 1E); label defaults to LAB
   # The launcher reads this root-only file and shreds it at once; the guest gets the config on
   # a one-time read-only drive, never on a command line or in the VM config.
   ( umask 077; printf %s "$jit" > "/run/runnerpool/$name.jit" ); unset jit
-  systemd-run --quiet --unit="$name" --slice=runnerpool.slice -p TimeoutStopSec=30 \
+  # KillMode=mixed: `systemctl stop` signals only the launcher, whose own teardown then
+  # stops the VM and removes the secret, jail and namespace without its helpers being killed.
+  systemd-run --quiet --unit="$name" --slice=runnerpool.slice -p TimeoutStopSec=30 -p KillMode=mixed \
     --setenv=RP_JIT_FILE="/run/runnerpool/$name.jit" \
     /usr/local/sbin/runnerpool-fc-runner jit "$VM_VCPU" "$VM_MEM" "$VM_SCRATCH"
   ev "spawned-vm $name label=$label vcpu=$VM_VCPU mem=${VM_MEM}MiB scratch=${VM_SCRATCH}GiB"

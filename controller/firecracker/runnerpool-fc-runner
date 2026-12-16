@@ -26,7 +26,10 @@ esac
 R=$JAIL/firecracker/$ID/root; NSPID=; SLPID=; FCPID=; STOPPED=
 
 CG=/sys/fs/cgroup/runnerpool-vm/$ID
-cg_live() { [ -e "$CG/cgroup.events" ] && grep -q '^populated 1' "$CG/cgroup.events"; }
+# Builtins only (read, [): during `systemctl stop` an external command could itself be
+# signalled and give a wrong answer. Run the unit with KillMode=mixed (the controller does).
+cg_live() { local k v; [ -e "$CG/cgroup.events" ] || return 1
+  while read -r k v; do [ "$k" = populated ] && { [ "$v" = 1 ]; return; }; done < "$CG/cgroup.events"; return 1; }
 cleanup() {
   trap - EXIT TERM INT
   # Stop the VM through its cgroup. Under --new-pid-ns Firecracker is the init of its own
@@ -35,10 +38,8 @@ cleanup() {
   # and the controller deletes the registration), so cgroup.kill it and wait until the
   # kernel reports the cgroup empty.
   local live=no; cg_live && live=yes
-  if [ $live = yes ]; then
-    echo 1 > "$CG/cgroup.kill"
-    for _ in $(seq 50); do cg_live || break; sleep 0.1; done
-  fi
+  [ -e "$CG/cgroup.kill" ] && echo 1 > "$CG/cgroup.kill"
+  for _ in $(seq 50); do cg_live || break; sleep 0.1; done
   ev "$ID teardown: vm_running_at_cleanup=$live now_running=$(cg_live && echo yes || echo no)"
   [ -f "$R/serial.log" ] && grep -aE '^RP-' "$R/serial.log" | tr -d '\r' | while read -r l; do ev "$ID $l"; done
   [ -e "$R/secret.img" ] && shred -u "$R/secret.img"
