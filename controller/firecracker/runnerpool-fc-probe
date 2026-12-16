@@ -1,0 +1,30 @@
+#!/bin/sh
+# RunnerPool Phase 1E probe: boots the probe microVM N times as rp-vm and compares a
+# single-threaded CPU benchmark (SHA-256 over 256 MiB) on the WSL host, in a rootless
+# container and in the microVM. Results: /var/log/runnerpool/fc-probe.log
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+FC=/opt/runnerpool/firecracker/v1.18.0/firecracker; IMG=/var/lib/runnerpool/vm/images
+RUN=/var/lib/runnerpool/vm/run; LOG=/var/log/runnerpool/fc-probe.log
+install -d -o rp-vm -g rp-vm -m 750 $RUN
+cat > $RUN/probe.json <<EOF
+{ "boot-source": { "kernel_image_path": "$IMG/vmlinux",
+                   "boot_args": "console=ttyS0 reboot=k panic=1 pci=off ro init=/sbin/rp-init" },
+  "drives": [ { "drive_id": "rootfs", "path_on_host": "$IMG/rootfs-probe.ext4",
+                "is_root_device": true, "is_read_only": true } ],
+  "machine-config": { "vcpu_count": 1, "mem_size_mib": 512 } }
+EOF
+chown rp-vm:rp-vm $RUN/probe.json
+ev() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" "$*" | tee -a $LOG; }
+ev "fc-probe start (1 vCPU, 512 MiB, no network, read-only rootfs)"
+for i in 1 2 3; do
+  s=$(date +%s%N)
+  out=$(runuser -u rp-vm -- timeout 90 $FC --no-api --config-file $RUN/probe.json --level Error 2>&1)
+  rc=$?; e=$(date +%s%N)
+  ev "vm$i exit=$rc wall_ms=$(( (e - s) / 1000000 )) $(echo "$out" | grep -E '^RP-' | tr '\n' ' ')"
+  [ $rc -ne 0 ] && echo "$out" | tail -15
+done
+s=$(date +%s%N); head -c 268435456 /dev/zero | sha256sum >/dev/null; e=$(date +%s%N)
+ev "host(wsl) sha256_256MiB_ms=$(( (e - s) / 1000000 ))"
+c=$(runuser -u rp-worker -- env XDG_RUNTIME_DIR=/run/user/2002 HOME=/home/rp-worker sh -c 'cd ~ && podman run --rm --network=none --cpus=1 localhost/gh-runner-omnilink:2.339.0 sh -c "s=\$(date +%s%N); head -c 268435456 /dev/zero | sha256sum >/dev/null; e=\$(date +%s%N); echo \$(( (e - s) / 1000000 ))"' 2>/dev/null)
+ev "container(rootless,--cpus=1) sha256_256MiB_ms=$c"
+ev "fc-probe end"
