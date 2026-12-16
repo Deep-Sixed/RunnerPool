@@ -154,7 +154,7 @@ case "${1:-}" in
       gh GET "/actions/runs/$run" | jq -r '"run: \(.name) | \(.display_title) | status=\(.status) conclusion=\(.conclusion) | created \(.created_at) | updated \(.updated_at)"'
       echo; echo "| job | runner | queue s | duration s | conclusion |"; echo "|---|---|---|---|---|"
       gh GET "/actions/runs/$run/jobs?per_page=100" | jq -r '.jobs[] |
-        "| \(.name) | \(.runner_name // "-") | \(if .started_at then ((.started_at|fromdateiso8601) - (.created_at|fromdateiso8601)) else "-" end) | \(if .completed_at and .started_at then ((.completed_at|fromdateiso8601) - (.started_at|fromdateiso8601)) else "-" end) | \(.conclusion // .status) |"'
+        "| \(.name) | \(if (.runner_name // "") == "" then "-" else .runner_name end) | \(if .status == "queued" then "- (still queued)" elif .started_at then ((.started_at|fromdateiso8601) - (.created_at|fromdateiso8601)) else "-" end) | \(if .completed_at and .started_at then ((.completed_at|fromdateiso8601) - (.started_at|fromdateiso8601)) else "-" end) | \(.conclusion // .status) |"'
       gh GET "/actions/runs/$run/jobs?per_page=100" | jq -r '[.jobs[]] | "wall time (first job created -> last job completed): \(((map(.completed_at // empty | fromdateiso8601) | max) // 0) - (map(.created_at|fromdateiso8601) | min)) s"'
       echo; echo "## Host (WSL VM, 5 s samples)"; echo
       [ -s "$m" ] && awk -F, 'NR>1 { n++; for (i=2;i<=12;i++) { s[i]+=$i; if ($i>p[i]) p[i]=$i } }
@@ -165,9 +165,9 @@ case "${1:-}" in
       first=$(awk -F, 'NR==2{print $1}' "$m" 2>/dev/null); last=$(tail -1 "$m" 2>/dev/null | cut -d, -f1)
       awk -v a="${first:-0}" -v b="${last:-9}" '$1>=a && $1<=b' "$LOG" > /tmp/rp-ev.$$
       echo "workers spawned: $(grep -c ' spawned ' /tmp/rp-ev.$$)"
-      grep ' online ' /tmp/rp-ev.$$ | sed 's/.*provision_s=//' | awk '{n++; s+=$1; if($1>m)m=$1} END{if(n) printf "provisioning: n=%d mean=%.1fs max=%.1fs\n", n, s/n, m}'
+      grep ' online ' /tmp/rp-ev.$$ | sed 's/.*provision_s=//' | awk '{n++; s+=$1; if($1>m)m=$1} END{if(n) printf "provisioning: n=%d mean=%.1fs max=%.1fs\n", n, s/n, m}' || true
       grep ' exited ' /tmp/rp-ev.$$ | awk '{for(i=1;i<=NF;i++){split($i,kv,"="); v[kv[1]]=kv[2]} n++; r[v["result"]]++; c+=v["cleanup_s"]; if(v["container"]!="no"||v["envfile"]!="no") bad++}
-        END{if(n){printf "exits: n=%d", n; for(k in r) printf " %s=%d", k, r[k]; printf "; cleanup mean=%.2fs; leftovers=%d\n", c/n, bad+0}}'
+        END{if(n){printf "exits: n=%d", n; for(k in r) printf " %s=%d", k, r[k]; printf "; cleanup mean=%.2fs; leftovers=%d\n", c/n, bad+0}}' || true
       grep -E 'spawn-failed|online-timeout' /tmp/rp-ev.$$ || true; rm -f /tmp/rp-ev.$$
       echo; echo "## Residue check (after the run)"; echo
       echo "worker containers: $(asu podman ps -a --format '{{.Names}}' 2>/dev/null | grep -c '^rp-w-' || true)"
