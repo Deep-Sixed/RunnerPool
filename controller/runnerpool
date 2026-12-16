@@ -127,7 +127,8 @@ case "${1:-}" in
   _sampler)
     tag=$2; out=/var/log/runnerpool/metrics-$tag.csv
     echo "ts,cpu_busy_pct,load1,mem_used_mb,mem_avail_mb,swap_used_mb,disk_read_kbs,disk_write_kbs,pool_cpu_pct,pool_mem_mb,prod_mem_mb,workers" > "$out"
-    cg=/sys/fs/cgroup; pool=$cg/runnerpool.slice; prod=$cg/system.slice/gh-runner-omnilink.service
+    # Rootless containers live under each user's manager, not under the launching units.
+    cg=/sys/fs/cgroup; pool=$cg/user.slice/user-2002.slice/user@2002.service; prod=$cg/user.slice/user-2001.slice/user@2001.service
     cpu() { awk '/^cpu /{print $2+$3+$4+$7+$8+$9, $5+$6}' /proc/stat; }
     dsk() { awk '$3 ~ /^sd[a-z]+$/ {r+=$6; w+=$10} END {print r+0, w+0}' /proc/diskstats; }
     pcpu() { awk '/^usage_usec/{print $2}' $pool/cpu.stat 2>/dev/null || echo 0; }

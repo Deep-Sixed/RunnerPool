@@ -61,7 +61,7 @@ same WSL distro as the production runner, using none of its accounts or files:
 | User | `rp-worker` (uid 2002), with its own subordinate uid range |
 | Home | a 40 GiB loop-mounted filesystem, which acts as its disk quota |
 | Outbound rules | the same policy as the production runner, for uid 2002: public hosts only; no local addresses, LAN, Tailscale or IPv6 |
-| Shared limit | `runnerpool.slice`: CPUQuota=600%, MemoryMax=12G, no swap, for all workers together |
+| Shared limit | CPUQuota=600%, MemoryMax=12G, no swap, TasksMax=4096 on `user@2002.service`, for all workers together (see the correction below) |
 | Per-worker limit | 3 CPUs, 5 GiB, 768 pids, no capabilities, no-new-privileges, the production seccomp profile |
 | Image | the production runner image, copied into `rp-worker`'s own image store |
 
@@ -92,6 +92,16 @@ to change repository contents.
 | Cleanup | 0.12 s; no container, no registration file and no GitHub registration left behind |
 
 ### Problems found and fixed
+
+- **The shared limit was first set on the wrong cgroup.** It was placed on
+  `runnerpool.slice`, which holds the transient units that launch the workers. But
+  rootless Podman puts each container under the user's own manager
+  (`user@2002.service/user.slice/libpod-*.scope`), so only the `podman` client processes
+  were in the slice. The per-worker 3 CPU / 5 GiB limits always applied; the shared
+  6 CPU / 12 GiB limit did not. It now sits on `user@2002.service`, and a running worker's
+  ancestors confirm it (memory.max=12884901888, cpu.max=600000/100000). The production
+  runner works the same way: its container is under `user@2001.service`, not under its
+  system unit.
 
 - **Stopping an idle worker took about 22 s and ended in SIGKILL.** The process tree was
   `podman-init → bash run.sh → bash run-helper.sh → Runner.Listener`. `podman-init` sends

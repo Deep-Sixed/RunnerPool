@@ -19,7 +19,7 @@ while (-not (Test-Path $StopFile) -and (Get-Date) -lt $end) {
     else { $v[$k] = $s.CookedValue }
   }
   $ac = [int]((Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue).BatteryStatus -eq 2)
-  '{0},{1:N1},{2:N0},{3:N1},{4:N0},{5:N1},{6}' -f (Get-Date).ToUniversalTime().ToString('s'), $v['temperature'],
+  '{0},{1:F1},{2:F0},{3:F1},{4:F0},{5:F1},{6}' -f (Get-Date).ToUniversalTime().ToString('s'), $v['temperature'],
     $v['% passive limit'], $v['% processor performance'], $v['processor frequency'], $v['% processor utility'], $ac |
     Add-Content -Encoding ascii $Out
   Start-Sleep 4

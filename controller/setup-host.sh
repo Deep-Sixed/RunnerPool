@@ -5,7 +5,9 @@
 #
 # - user rp-worker (uid 2002), its own subuid range and a 40 GiB loop-mounted home (disk quota);
 # - outbound rules for uid 2002, identical to the production runner's;
-# - runnerpool.slice: aggregate cap for all test workers (CPU 600%, 12 GiB);
+# - aggregate cap for all test workers on user@2002.service (CPU 600%, 12 GiB, no swap):
+#   rootless Podman puts every container of rp-worker under that unit, not under the
+#   transient units in runnerpool.slice (which hold only the podman client processes);
 # - a copy of the production image, loaded into rp-worker's own image store.
 set -eu
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -63,6 +65,8 @@ TasksMax=4096
 EOF
 systemctl daemon-reload
 systemctl enable --now runnerpool-egress.service >/dev/null
+# The limit that actually binds the containers (persists in /etc/systemd/system.control).
+systemctl set-property user@$UID_.service CPUQuota=600% MemoryMax=12G MemorySwapMax=0 TasksMax=4096
 
 # Copy the production image into rp-worker's store (read-only use of the production store).
 asu() { u=$1; id=$(id -u $u); shift; runuser -u $u -- env XDG_RUNTIME_DIR=/run/user/$id HOME=$(getent passwd $u | cut -d: -f6) sh -c "cd ~ && $*"; }
@@ -79,5 +83,5 @@ fi
 echo "--- result"
 id $U; df -h /home/$U | tail -1
 nft list table inet runnerpool | grep -c reject | sed 's/^/reject rules: /'
-systemctl show runnerpool.slice -p CPUQuotaPerSecUSec -p MemoryMax
+systemctl show user@$UID_.service -p CPUQuotaPerSecUSec -p MemoryMax -p MemorySwapMax
 asu $U "podman images --format '{{.Repository}}:{{.Tag}} {{.ID}}'" 2>&1 | grep -v level=warning
