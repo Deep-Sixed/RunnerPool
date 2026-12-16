@@ -29,14 +29,17 @@ CG=/sys/fs/cgroup/runnerpool-vm/$ID
 cg_live() { [ -e "$CG/cgroup.events" ] && grep -q '^populated 1' "$CG/cgroup.events"; }
 cleanup() {
   trap - EXIT TERM INT
-  # Stop the VM through its cgroup, not a PID: Firecracker's parent is the jailer, so a PID
-  # check can see a zombie as alive. SIGTERM every process in the cgroup, wait until the
-  # kernel reports it empty, and use cgroup.kill as the last resort.
-  if cg_live; then
-    while read -r p; do [ "$p" -gt 1 ] && kill -TERM "$p" 2>/dev/null; done < "$CG/cgroup.procs"
-    for _ in $(seq 20); do cg_live || break; sleep 0.25; done
-    cg_live && { echo 1 > "$CG/cgroup.kill"; for _ in $(seq 20); do cg_live || break; sleep 0.1; done; }
+  # Stop the VM through its cgroup. Under --new-pid-ns Firecracker is the init of its own
+  # PID namespace, so the kernel drops SIGTERM sent from outside (measured: still running
+  # 5 s later). The VM keeps no state worth a graceful stop (its scratch disk is destroyed
+  # and the controller deletes the registration), so cgroup.kill it and wait until the
+  # kernel reports the cgroup empty.
+  local live=no; cg_live && live=yes
+  if [ $live = yes ]; then
+    echo 1 > "$CG/cgroup.kill"
+    for _ in $(seq 50); do cg_live || break; sleep 0.1; done
   fi
+  ev "$ID teardown: vm_running_at_cleanup=$live now_running=$(cg_live && echo yes || echo no)"
   [ -f "$R/serial.log" ] && grep -aE '^RP-' "$R/serial.log" | tr -d '\r' | while read -r l; do ev "$ID $l"; done
   [ -e "$R/secret.img" ] && shred -u "$R/secret.img"
   [ -n "$SLPID" ] && kill "$SLPID" 2>/dev/null; [ -n "$NSPID" ] && kill "$NSPID" 2>/dev/null
