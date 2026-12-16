@@ -175,3 +175,28 @@ the single busy production runner. One completed job had waited **20,181 s (5.6 
 the queue, and another was still waiting after 28,196 s (7.8 h). The other production
 runner, on another machine, was online and idle, probably because it lacks the
 production label.
+
+## 1B benchmark results so far
+
+All runs used the OmniLink gateway test suite (3 jobs: Python 3.12, 3.13, 3.14) on
+single-use JIT container workers on P70. The production runner was busy during every run.
+
+| Run | Workers | Wall time | Speed-up vs 1 | Per-job slowdown vs alone | Mean / max temp | ≥ 90 °C | Throttling | Leftovers | Report |
+|---|---|---|---|---|---|---|---|---|---|
+| w1-matrix | 1 | 6,470 s (107.8 min) | 1.00× | — | 85.0 / 92.9 °C | 6 % | none | 0 | [w1](benchmarks/w1-matrix.md) |
+| w2-matrix | 2 | 4,675 s (77.9 min) | 1.38× | +16 to +26 % (in parallel) | 87.9 / 92.9 °C (90.5 while 2 ran) | 35 % | none | 0 | [w2](benchmarks/w2-matrix.md) |
+| w3-matrix | 3 | 2,706 s (45.1 min) | **2.39×** | +19 to +29 % | 91.3 / 92.9 °C | 90 % | none | 0 | [w3](benchmarks/w3-matrix.md) |
+
+Across 9 jobs on 9 single-use runners:
+
+- every job succeeded;
+- every exit was graceful;
+- mean cleanup was 0.11 s;
+- nothing was left behind.
+
+Provisioning took 4.9–9.8 s per runner.
+
+**Open:**
+
+- the 4-job saturation run (needs the owner's go-ahead);
+- a real job in a microVM (needs a runner-label input on OmniLink's benchmark workflow).
