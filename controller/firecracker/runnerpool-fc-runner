@@ -1,0 +1,83 @@
+#!/bin/bash
+# RunnerPool Phase 1E: launch one runner microVM under the jailer.
+#   runnerpool-fc-runner test [VCPU] [MEM_MIB] [SCRATCH_GIB]   toolchain/network checks, no registration
+#   runnerpool-fc-runner jit  [VCPU] [MEM_MIB] [SCRATCH_GIB]   JIT config on stdin; runs one job
+# Network: per-VM user+net namespace owned by rp-vm, NAT inside it only, slirp4netns as uid
+# 2003 as the uplink, so the host's RunnerPool egress rules apply (public hosts only).
+# Drives: vda runner image (read-only), vdb one-time secret (read-only, shredded after exit),
+# vdc scratch (sparse ext4, writable overlay upper; destroyed after exit).
+set -uo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+MODE=${1:?test|jit}; VCPU=${2:-1}; MEM=${3:-1024}; SCR=${4:-4}
+FCDIR=/opt/runnerpool/firecracker/v1.18.0; IMG=/var/lib/runnerpool/vm/images
+RIMG=$IMG/runner-2.339.0.ext4; JAIL=/srv/runnerpool-jail; LOG=/var/log/runnerpool/fc-probe.log
+ID=rpvm-run-$(date +%H%M%S)-$$
+ev() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" "$*" | tee -a $LOG; }
+[ -f "$RIMG" ] || { echo "no runner image; run build-runner-image.sh"; exit 1; }
+case "$MODE" in test) SECRET=TEST ;; jit) SECRET=$(head -c 65536) ;; *) exit 2 ;; esac
+
+# 1) Namespace with fc0, forwarding and NAT inside it only.
+NSH=$(mktemp -p /run); chmod 644 "$NSH"; PIDF=/run/$ID.pid; install -o rp-vm -m 644 /dev/null "$PIDF"
+cat > "$NSH" <<EOF
+set -e
+ip link set lo up
+ip tuntap add fc0 mode tap user 0 && ip addr add 172.30.0.1/30 dev fc0 && ip link set fc0 up
+echo 1 > /proc/sys/net/ipv4/ip_forward
+nft -f - <<NFT
+table ip rpvm {
+  chain post {
+    type nat hook postrouting priority srcnat;
+    oifname "tap0" masquerade
+  }
+}
+NFT
+nft list table ip rpvm >/dev/null
+echo \$\$ > $PIDF
+echo ready
+exec sleep infinity
+EOF
+runuser -u rp-vm -- unshare --user --map-root-user --net --fork sh "$NSH" > /run/$ID.ns.out 2>&1 &
+for _ in $(seq 50); do grep -q ready /run/$ID.ns.out 2>/dev/null && break; sleep 0.1; done
+NSPID=$(cat "$PIDF")
+grep -q ready /run/$ID.ns.out || { ev "$ID netns setup failed: $(tr '\n' ' ' < /run/$ID.ns.out)"; [ -n "$NSPID" ] && kill "$NSPID"; exit 1; }
+runuser -u rp-vm -- slirp4netns --configure --mtu=65520 --disable-host-loopback "$NSPID" tap0 > /run/$ID.slirp.out 2>&1 &
+SLPID=$!
+for _ in $(seq 100); do nsenter -t "$NSPID" -n ip -4 route show default 2>/dev/null | grep -q tap0 && break; sleep 0.05; done
+
+# 2) Jail: image hard-linked read-only, secret drive, sparse scratch disk.
+R=$JAIL/firecracker/$ID/root; mkdir -p "$R"
+ln "$RIMG" "$R/rootfs.ext4"; ln "$IMG/$(readlink $IMG/vmlinux)" "$R/vmlinux"
+( umask 077; printf %s "$SECRET" > "$R/secret.img"; truncate -s $(( ( ${#SECRET} / 4096 + 1 ) * 4096 )) "$R/secret.img" ); unset SECRET
+truncate -s ${SCR}G "$R/scratch.ext4"; mkfs.ext4 -q -L rp-scratch "$R/scratch.ext4"
+cat > "$R/vm.json" <<EOF
+{ "boot-source": { "kernel_image_path": "/vmlinux",
+    "boot_args": "console=ttyS0 reboot=k panic=1 pci=off ro init=/sbin/rp-runner-init ip=172.30.0.2::172.30.0.1:255.255.255.252::eth0:off" },
+  "drives": [
+    { "drive_id": "rootfs",  "path_on_host": "/rootfs.ext4",  "is_root_device": true,  "is_read_only": true },
+    { "drive_id": "secret",  "path_on_host": "/secret.img",   "is_root_device": false, "is_read_only": true },
+    { "drive_id": "scratch", "path_on_host": "/scratch.ext4", "is_root_device": false, "is_read_only": false } ],
+  "network-interfaces": [ { "iface_id": "eth0", "guest_mac": "06:00:AC:1E:00:02", "host_dev_name": "fc0" } ],
+  "machine-config": { "vcpu_count": $VCPU, "mem_size_mib": $MEM } }
+EOF
+chown -R 2003:2003 "$R"
+mkdir -p /sys/fs/cgroup/runnerpool-vm
+echo "+cpu +memory +pids" > /sys/fs/cgroup/runnerpool-vm/cgroup.subtree_control 2>/dev/null
+ev "$ID start mode=$MODE vcpu=$VCPU mem=${MEM}MiB scratch=${SCR}GiB"
+s=$(date +%s%N)
+out=$(timeout 3600 "$FCDIR/jailer" --id "$ID" --exec-file "$FCDIR/firecracker" --uid 2003 --gid 2003 \
+  --chroot-base-dir "$JAIL" --netns "/proc/$NSPID/ns/net" --new-pid-ns --cgroup-version 2 \
+  --parent-cgroup runnerpool-vm --cgroup cpu.max="$(( VCPU * 100000 )) 100000" \
+  --cgroup memory.max=$(( (MEM + 128) * 1048576 )) \
+  -- --no-api --config-file /vm.json --level Error 2>&1)
+rc=$?; e=$(date +%s%N)
+ev "$ID exit=$rc wall_ms=$(( (e - s) / 1000000 ))"
+echo "$out" | grep -E '^RP-' | while read -r l; do ev "$ID $l"; done
+[ $rc -ne 0 ] && echo "$out" | tail -15 | while read -r l; do ev "$ID err: $l"; done
+
+# 3) Teardown: secret first, then jail, uplink, namespace, cgroup.
+shred -u "$R/secret.img"
+kill "$SLPID" "$NSPID" 2>/dev/null
+for _ in $(seq 20); do kill -0 "$SLPID" 2>/dev/null || kill -0 "$NSPID" 2>/dev/null || break; sleep 0.25; done
+rm -rf "$JAIL/firecracker/$ID" /run/$ID.ns.out /run/$ID.slirp.out "$NSH" "$PIDF"
+rmdir /sys/fs/cgroup/runnerpool-vm/$ID 2>/dev/null
+ev "$ID cleanup jail=$([ -e "$JAIL/firecracker/$ID" ] && echo 1 || echo 0) cgroup=$([ -e /sys/fs/cgroup/runnerpool-vm/$ID ] && echo 1 || echo 0)"
