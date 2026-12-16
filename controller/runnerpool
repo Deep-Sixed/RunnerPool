@@ -7,7 +7,9 @@
 #                               single-use workers are replaced as they finish; exits
 #                               (and reaps) after IDLE_EXIT_S seconds with no work (default 300)
 #   runnerpool status           local workers and the repo's LABEL runners
-#   runnerpool reap             stop local workers, delete idle rp-w-* registrations
+#   runnerpool reap             stop local container workers, delete idle rp-w-* registrations
+#   runnerpool spawn-vm N [LABEL]  start N single-use microVM workers (label LABEL_VM by default)
+#   runnerpool stop NAME        stop one worker (rp-w-* or rp-v-*) and delete its registration
 #   runnerpool selftest         one unregistered container: isolation checks (no token)
 #   runnerpool sample TAG | sample-stop TAG
 #                               5 s host metrics to /var/log/runnerpool/metrics-TAG.csv
@@ -25,6 +27,8 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 CONF=/etc/runnerpool/runnerpool.conf
 [ -r "$CONF" ] && . "$CONF"
 : "${REPO:?set REPO=owner/name in $CONF}"; : "${LABEL:=runnerpool-exp}"; : "${MAX:=4}"
+# MicroVM workers (Phase 1E): their own label, so container benchmarks never hand jobs to VMs.
+: "${LABEL_VM:=runnerpool-vm}"; : "${VM_MAX:=2}"; : "${VM_VCPU:=3}"; : "${VM_MEM:=5120}"; : "${VM_SCRATCH:=20}"
 U=rp-worker; UID_=2002
 IMAGE=${IMAGE:-localhost/gh-runner-omnilink:2.339.0}
 TOKEN_FILE=/etc/runnerpool/github.token
@@ -74,6 +78,23 @@ spawn_one() {
   echo "started $name"
 }
 
+spawn_vm_one() { # a single-use microVM worker (Phase 1E); label defaults to LABEL_VM
+  local label=$1 name="rp-v-$(date +%H%M%S)-$RANDOM" t0; t0=$(date +%s.%N)
+  local body; body=$(jq -nc --arg n "$name" --arg l "$label" '{name:$n, runner_group_id:1, labels:[$l], work_folder:"_work"}')
+  local jit; jit=$(gh POST /actions/runners/generate-jitconfig "$body" | jq -r .encoded_jit_config)
+  [ -n "$jit" ] && [ "$jit" != null ] || { echo "JIT config failed for $name" >&2; ev "spawn-failed $name"; return 1; }
+  install -d -m 700 /run/runnerpool
+  # The launcher reads this root-only file and shreds it at once; the guest gets the config on
+  # a one-time read-only drive, never on a command line or in the VM config.
+  ( umask 077; printf %s "$jit" > "/run/runnerpool/$name.jit" ); unset jit
+  systemd-run --quiet --unit="$name" --slice=runnerpool.slice -p TimeoutStopSec=30 \
+    --setenv=RP_JIT_FILE="/run/runnerpool/$name.jit" \
+    /usr/local/sbin/runnerpool-fc-runner jit "$VM_VCPU" "$VM_MEM" "$VM_SCRATCH"
+  ev "spawned-vm $name label=$label vcpu=$VM_VCPU mem=${VM_MEM}MiB scratch=${VM_SCRATCH}GiB"
+  systemd-run --quiet --unit="rp-await-$name" --collect /usr/local/sbin/runnerpool _await "$name" "$t0"
+  echo "started $name"
+}
+
 queued_jobs() { # jobs waiting for LABEL across the repo's queued/in-progress runs
   local n=0 id
   for s in queued in_progress; do
@@ -91,6 +112,20 @@ case "${1:-}" in
     [ $((n + have)) -le "$MAX" ] || { echo "refusing: $have running + $n > max $MAX" >&2; exit 1; }
     systemctl start user@$UID_.service runnerpool-egress.service
     for _ in $(seq "$n"); do spawn_one; done ;;
+  spawn-vm) # spawn-vm N [LABEL]
+    n=${2:-1}; label=${3:-$LABEL_VM}
+    have=$(systemctl list-units --plain --no-legend 'rp-v-*.service' | awk '$3=="active"' | wc -l)
+    [ $((n + have)) -le "$VM_MAX" ] || { echo "refusing: $have VMs running + $n > max $VM_MAX" >&2; exit 1; }
+    for _ in $(seq "$n"); do spawn_vm_one "$label"; done ;;
+  stop) # stop NAME — stop one worker (container rp-w-* or microVM rp-v-*) and remove its registration
+    name=${2:?worker name}; case "$name" in rp-w-*|rp-v-*) ;; *) echo "not a RunnerPool worker" >&2; exit 1;; esac
+    case "$name" in rp-w-*) asu podman stop -t 20 "$name" >/dev/null 2>&1 || true;; esac
+    t0=$(date +%s.%N); systemctl stop "$name.service" 2>/dev/null || true; systemctl reset-failed "$name.service" 2>/dev/null || true
+    ev "stopped $name stop_s=$(echo "$(date +%s.%N) - $t0" | bc)"
+    if [ -r "$TOKEN_FILE" ]; then
+      runners_json | jq -r --arg n "$name" '.runners[] | select(.name==$n and (.busy|not)) | .id' |
+        while read -r id; do gh DELETE "/actions/runners/$id" >/dev/null && echo "deleted runner $id" && ev "deregistered $id ($name)"; done
+    fi ;;
   autoscale)
     want=${2:?max workers}; idle_exit=${3:-300}
     [ "$want" -le "$MAX" ] || { echo "max is $MAX" >&2; exit 1; }
@@ -203,5 +238,5 @@ case "${1:-}" in
         t "LAN 192.168.1.1 (should be blocked)" http://192.168.1.1
         t "Tailscale 100.100.100.100 (should be blocked)" http://100.100.100.100
         t "host gateway 10.0.2.2 (should be blocked)" http://10.0.2.2' 2>&1 | grep -v level=warning ;;
-  *) sed -n '2,24p' "$0"; exit 1 ;;
+  *) sed -n '2,26p' "$0"; exit 1 ;;
 esac
