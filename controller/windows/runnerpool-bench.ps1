@@ -12,7 +12,7 @@ param([Parameter(Mandatory)][ValidateSet('start', 'stop')][string]$Action,
 $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force $Dir | Out-Null
 $csv = Join-Path $Dir "thermal-$Tag.csv"; $stop = Join-Path $Dir "stop-$Tag"; $task = "RunnerPool sampler $Tag"
-function Rp { & wsl.exe -d $Distro -u root -e nsenter --target 1 --mount -- /usr/local/sbin/runnerpool @args }
+function Invoke-RunnerPool { & wsl.exe -d $Distro -u root -e nsenter --target 1 --mount -- /usr/local/sbin/runnerpool @args }
 
 if ($Action -eq 'start') {
   Remove-Item -Force -ErrorAction SilentlyContinue $stop
@@ -21,18 +21,18 @@ if ($Action -eq 'start') {
   $s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Hours 5) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
   Register-ScheduledTask -TaskName $task -Action $a -Principal $p -Settings $s -Force | Out-Null
   Start-ScheduledTask -TaskName $task
-  Rp sample $Tag
+  Invoke-RunnerPool sample $Tag
   & wsl.exe -d $Distro -u root -e systemd-run --quiet --unit "rp-autoscale-$Tag" --collect /usr/local/sbin/runnerpool autoscale $Workers 300
   "started: Windows sampler, WSL sampler, autoscale max=$Workers (tag $Tag)"
 } else {
   if (-not $RunId) { throw '-RunId is required for stop' }
   New-Item -ItemType File -Force $stop | Out-Null
   & wsl.exe -d $Distro -u root -e systemctl stop "rp-autoscale-$Tag.service" 2>$null
-  Rp reap | Out-Null
-  Rp sample-stop $Tag
+  Invoke-RunnerPool reap | Out-Null
+  Invoke-RunnerPool sample-stop $Tag
   Start-Sleep 6
   Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
-  Rp report $Tag $RunId
+  Invoke-RunnerPool report $Tag $RunId
   ''; '## Windows (thermal and CPU, 5 s samples)'; ''
   $rows = Import-Csv $csv
   if ($rows) {
