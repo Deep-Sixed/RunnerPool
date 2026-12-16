@@ -33,11 +33,15 @@ mount -o nodev,nosuid /dev/vdc /mnt/s || { echo "RP-RUNNER scratch mount failed"
 mkdir -p /mnt/s/upper /mnt/s/work
 mount -t overlay overlay -o lowerdir=/,upperdir=/mnt/s/upper,workdir=/mnt/s/work /mnt/root || { echo "RP-RUNNER overlay failed"; reboot -f; }
 mount --move /dev /mnt/root/dev; mount --move /proc /mnt/root/proc
-exec chroot /mnt/root /sbin/rp-stage2
+# pivot_root, not a bare chroot: the kernel refuses unprivileged user namespaces (bubblewrap)
+# to a process whose root is not its mount namespace's root.
+mkdir -p /mnt/root/oldroot; cd /mnt/root && pivot_root . oldroot && exec chroot . /sbin/rp-stage2
+echo "RP-RUNNER pivot_root failed"; reboot -f
 EOF
 cat > "$R/sbin/rp-stage2" <<'EOF'
 #!/bin/sh
 # Stage 2: mounts, one-time secret, drop to the runner user, run the listener (or checks).
+umount -l /oldroot 2>/dev/null
 mount -t sysfs sys /sys; mount -t cgroup2 cgroup2 /sys/fs/cgroup 2>/dev/null
 mkdir -p /dev/pts /dev/shm; mount -t devpts devpts /dev/pts; mount -t tmpfs -o size=512m,mode=1777 tmpfs /dev/shm
 mount -t tmpfs -o mode=1777 tmpfs /tmp
