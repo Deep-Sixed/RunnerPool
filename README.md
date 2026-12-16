@@ -29,3 +29,5 @@ Public-repository code must be treated as potentially untrusted. Do not execute 
 ## Status
 
 Research and design only. No runner infrastructure has been provisioned. No virtualization backend or license has been selected.
+
+- Phase 0, the P70 hardware and virtualization audit: [docs/phase-0-p70-audit.md](docs/phase-0-p70-audit.md).
