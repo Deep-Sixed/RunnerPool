@@ -52,13 +52,56 @@ container (`--cpus=1`, Ubuntu 24.04 image).
   the baseline and production jobs were loading the CPU at the same time. A fair comparison
   needs the same binary in all three, several runs, and an idle host.
 
+## Step 2: jailer and networking ([`controller/firecracker/runnerpool-fc-netprobe`](../controller/firecracker/runnerpool-fc-netprobe))
+
+**Constraint.** All WSL distros share one network namespace. On P70 it has
+`ip_forward=0`, and Tailscale hooks the FORWARD chain there. Turning on forwarding for
+the whole host would change routing for every distro and for the owner's Tailscale node,
+so the design avoids it.
+
+**Design.** Per VM:
+
+- **Namespace:** a user and network namespace owned by `rp-vm` (uid 2003). It holds the
+  VM's tap device `fc0` (172.30.0.1/30) and an uplink `tap0` created by `slirp4netns`,
+  which runs as uid 2003.
+- **Forwarding and NAT:** switched on **inside that namespace only**. Traffic leaves P70
+  as ordinary sockets owned by uid 2003, so the existing RunnerPool egress table (now
+  covering uids 2002 and 2003) applies the same policy as for container workers: public
+  hosts only.
+- **Jailer:** Firecracker's jailer runs as root. It creates a chroot (kernel and root
+  filesystem hard-linked in), a new PID namespace, and a cgroup (`runnerpool-vm/<id>`,
+  1 CPU, 640 MiB, all VMs together capped at 2 CPUs and 4 GiB). It joins the namespace
+  above, then drops to uid/gid 2003 before starting Firecracker.
+
+**Result** (committed version, a3be34d, 14:34 UTC; same behavior in the 13:09 run):
+
+| Check | Result |
+|---|---|
+| Guest network | `eth0` 172.30.0.2/30, default route via 172.30.0.1 |
+| Uplink ready | 22 ms after starting slirp4netns |
+| First public connection | 0.03 s after init |
+| 1.1.1.1:443, DNS for github.com, github.com:443 | reachable |
+| LAN gateway, Tailscale 100.100.100.100, slirp host gateway, this host's address | **blocked** |
+| Host egress counters (uid 2003) | rejects counted on the local-address and private-range rules |
+| VM | exit 0; 19.8 s including about 18 s of network tests |
+| Cleanup | 0 processes, 0 jail directories, 0 cgroups |
+
+**Bugs found on the way:**
+
+- **The one-line nftables rule was invalid,** so the namespace had no masquerade rule
+  and public traffic silently failed. The namespace setup now stops if `nft` fails.
+- **Overlapping probes cleaned up each other's resources.** Each probe found its
+  namespace with `pgrep -n "sleep infinity"`, which picks the newest match. Two probes
+  that ran at the same time left one jail directory and one cgroup behind, which were
+  removed by hand. The namespace PID now comes from a file written inside the namespace.
+
 ## Not done yet
 
-1. **The jailer:** chroot, cgroups, a fresh mount namespace and seccomp per VM, with the
-   VM starting as root and dropping to `rp-vm`. The prototype ran Firecracker directly as
-   an unprivileged user with Firecracker's default seccomp filters.
-2. **Networking:** a TAP device per VM, plus nftables rules equivalent to the container
-   workers' (public hosts only).
+1. **Seccomp under the jailer:** confirm that Firecracker's default seccomp filters are
+   active in the jailed run (they are by default; not yet checked from outside).
+2. **One namespace per concurrent VM:** each VM uses the same addresses (172.30.0.0/30)
+   inside its own namespace, so they do not collide. Several VMs at once have not been
+   tested.
 3. **A runner inside the VM:** a guest image with the Actions runner and the CI
    dependencies (Python 3.12–3.14, Node 22, bubblewrap, Chromium libraries). The job's
    workspace and caches must fit the VM's disk.
