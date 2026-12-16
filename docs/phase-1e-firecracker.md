@@ -186,10 +186,54 @@ The kernel refuses to create a user namespace for a process whose root is not th
 its mount namespace. Step 4's probe ran without a chroot, so it passed. `pivot_root` fixed
 it.
 
+## Step 6: controller hook and the microVM worker lifecycle
+
+**Commands added to the controller:**
+
+- `runnerpool spawn-vm N [LABEL]` registers a single-use JIT runner under its own label
+  (`LABEL_VM`, default `runnerpool-vm`), so container benchmarks that target
+  `runnerpool-exp` never hand jobs to VMs.
+  - The JIT config goes to a root-only file that the launcher reads and shreds at once;
+    the guest gets it on the one-time secret drive.
+  - The VM runs in a systemd unit (`rp-v-*`, `KillMode=mixed`). Sizes come from the
+    config: `VM_VCPU`, `VM_MEM` and `VM_SCRATCH`, default 3 vCPU, 5 GiB and 20 GiB.
+- `runnerpool stop NAME` stops one worker, container or VM, and deletes only its
+  registration. `reap` would stop every container worker, including a benchmark's.
+
+**Lifecycle test.** Run 16:35–16:44 UTC during w2-matrix, with the label
+`runnerpool-vm-test`, which no workflow targets, at 1 vCPU and 1 GiB. Final run:
+
+| Step | Result |
+|---|---|
+| spawn-vm → online on GitHub | 17.2 s (container workers: about 5 s) |
+| While running | Firecracker as uid 2003, seccomp mode 2; no JIT config in any command line; the registration file shredded once read |
+| `stop` | 3.7 s. The launcher saw the VM running, used `cgroup.kill`, and confirmed it was gone |
+| Afterwards | registration deleted; 0 Firecracker processes, 0 `rp-vm` processes, 0 jails, 0 cgroups, 0 registration files |
+| w2-matrix | unaffected; its two container workers kept running |
+
+**Bugs found on the way.** Leftovers from each were removed by hand:
+
+1. **Wait loop:** the wait for Firecracker's PID only slept once the jailer had exited,
+   so it gave up within milliseconds and tore the jail down while the VM was starting.
+   It now waits up to 5 s for the PID file or the VM's cgroup.
+2. **SIGTERM is ignored:** under `--new-pid-ns`, Firecracker is the init of its own PID
+   namespace, so the kernel drops SIGTERM sent from outside (measured: still running 5 s
+   later). Teardown now uses `cgroup.kill`. The VM keeps no state worth a graceful stop.
+3. **`systemctl stop` killed the teardown's own helpers.** The default
+   `KillMode=control-group` signals every process in the unit and keeps rescanning for
+   new ones, so the teardown's `grep` was killed and read as "VM not running". It could
+   equally have interrupted `shred`. VM units now use `KillMode=mixed`, and the liveness
+   check uses only shell builtins.
+
+**Improvement noted:** the secret drive stays in the jail until teardown. The launcher
+could shred it as soon as the runner is online.
+
 ## Not done yet
 
 1. **One real OmniLink job in a microVM** (`jit` mode, about 3 vCPU and 5 GiB, 20 GiB
-   scratch), compared with a container worker. This also needs a controller hook so that
-   `autoscale` can start microVM workers.
+   scratch), compared with a container worker. The runner image, controller hook and
+   lifecycle are ready. Routing a job to `runnerpool-vm` needs the benchmark workflow to
+   accept a runner label as an input, which is a small OmniLink change that needs your
+   approval.
 2. **A fair CPU and disk comparison** (same binary, several runs, idle host), then one
    real OmniLink job in a microVM measured against a container worker.
