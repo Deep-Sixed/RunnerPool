@@ -99,8 +99,11 @@ s=$(date +%s%N)
   --cgroup memory.max=$(( (MEM + 128) * 1048576 )) \
   -- --no-api --config-file /vm.json --level Error > "$R/serial.log" 2>&1 &
 JPID=$!
-for _ in $(seq 100); do [ -s "$R/firecracker.pid" ] && break; kill -0 "$JPID" 2>/dev/null || [ -s "$R/firecracker.pid" ] || sleep 0.05; done
-FCPID=$(cat "$R/firecracker.pid" 2>/dev/null)
+CG=/sys/fs/cgroup/runnerpool-vm/$ID
+for _ in $(seq 100); do   # up to 5 s for the PID file (or the VM's cgroup) to show Firecracker
+  FCPID=$(cat "$R/firecracker.pid" 2>/dev/null || head -1 "$CG/cgroup.procs" 2>/dev/null)
+  [ -n "$FCPID" ] && break; sleep 0.05
+done
 [ -n "$FCPID" ] || { wait "$JPID"; ev "$ID jailer failed rc=$?: $(tail -5 "$R/serial.log" | tr '\n' ' ')"; exit 1; }
 # Wait for the VM (bounded by 1 h); `sleep & wait` keeps signals responsive.
 for _ in $(seq 7200); do kill -0 "$FCPID" 2>/dev/null || break; sleep 0.5 & wait $!; done
