@@ -272,18 +272,22 @@ case "${1:-}" in
         t "host gateway 10.0.2.2 (should be blocked)" http://10.0.2.2' 2>&1 | grep -v level=warning ;;
   microbench) # microbench ROUNDS TAG — a transient unit, since a full set takes several minutes
     rounds=${2:-3}; tag=${3:?tag}; case "$tag$rounds" in *[!A-Za-z0-9._=-]*) echo "bad tag" >&2; exit 1;; esac
-    systemd-run --quiet --unit="rp-microbench-$tag" --collect -p KillMode=mixed /usr/local/sbin/runnerpool _microbench "$rounds" "$tag"
+    systemd-run --quiet --unit="rp-microbench-$tag" --collect -p KillMode=mixed --setenv=MB_WAIT_S="${MB_WAIT_S:-3600}" \
+      /usr/local/sbin/runnerpool _microbench "$rounds" "$tag"
     echo "results: /var/log/runnerpool/microbench-$tag.log" ;;
   _microbench)
     rounds=$2; tag=$3; out=/var/log/runnerpool/microbench-$tag.log; B=/usr/local/lib/runnerpool/rp-bench
     # The production runner is noted per backend run: busy means its job was competing.
     prod() { pgrep -u 2001 -f Runner.Worker >/dev/null && echo busy || echo idle; }
-    # Each backend run first waits (up to 1 h) for the production runner to be idle.
-    wait_idle() { for _ in $(seq 360); do [ "$(prod)" = idle ] && return 0; sleep 10; done; return 1; }
+    # Each backend run first waits for the production runner to be idle: up to MB_WAIT_S
+    # seconds (default 3600; 0 = do not wait). The backends alternate, so with a busy
+    # production runner they still share comparable conditions; prod= records which.
+    wait_idle() { local n=$(( ${MB_WAIT_S:-3600} / 10 )); for _ in $(seq $n); do [ "$(prod)" = idle ] && return 0; sleep 10; done
+                  [ "$(prod)" = idle ]; }
     ev "microbench start $tag rounds=$rounds"
     for r in $(seq "$rounds"); do
       for k in host container vm; do
-        wait_idle || echo "== production runner still busy after 1 h; running anyway" >> "$out"
+        wait_idle || echo "== production runner busy (waited up to ${MB_WAIT_S:-3600} s); running anyway" >> "$out"
         echo "== round $r $k prod=$(prod) $(date -u +%FT%TZ)" >> "$out"
         case $k in
           host) runuser -u $U -- sh $B /home/$U/rp-bench-host >> "$out" 2>&1 || echo "RP-BENCH-FAILED" >> "$out" ;;
