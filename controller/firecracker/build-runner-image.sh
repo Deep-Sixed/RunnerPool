@@ -49,7 +49,15 @@ mount -t sysfs sys /sys; mount -t cgroup2 cgroup2 /sys/fs/cgroup 2>/dev/null
 mkdir -p /dev/pts /dev/shm; mount -t devpts devpts /dev/pts; mount -t tmpfs -o size=512m,mode=1777 tmpfs /dev/shm
 mount -t tmpfs -o mode=1777 tmpfs /tmp
 J=$(tr -d '\0' < /dev/vdb)
-echo "RP-RUNNER stage2 uptime_s=$(cut -d' ' -f1 /proc/uptime) nproc=$(nproc) mem=$(awk '/MemTotal/{print $2}' /proc/meminfo)kB scratch_free=$(df -h / | awk 'NR==2{print $4}')"
+# Optional page-cache trim (kernel argument rp.trim_mb=N, set by the launcher): every 30 s,
+# if the guest's page cache exceeds N MiB, drop clean cache. With the balloon's free page
+# reporting the freed memory then goes back to the host. Off (0) unless the launcher sets it.
+TRIM=$(sed -n 's/.*rp\.trim_mb=\([0-9]*\).*/\1/p' /proc/cmdline); TRIM=${TRIM:-0}
+if [ "$TRIM" -gt 0 ]; then
+  ( while sleep 30; do c=$(awk '/^Cached/{print int($2/1024)}' /proc/meminfo)
+      [ "$c" -gt "$TRIM" ] && echo 1 > /proc/sys/vm/drop_caches; done ) &
+fi
+echo "RP-RUNNER stage2 uptime_s=$(cut -d' ' -f1 /proc/uptime) nproc=$(nproc) mem=$(awk '/MemTotal/{print $2}' /proc/meminfo)kB scratch_free=$(df -h / | awk 'NR==2{print $4}') trim_mb=$TRIM"
 cp -a /opt/runner-template/. /runner/ && chown -R 2001:2001 /runner /home/runner /opt/hostedtoolcache
 ENVS="HOME=/home/runner PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 RUNNER_TOOL_CACHE=/opt/hostedtoolcache AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache"
 asrunner() { setpriv --reuid=2001 --regid=2001 --init-groups --no-new-privs env -i $ENVS "$@"; }

@@ -278,9 +278,12 @@ case "${1:-}" in
     rounds=$2; tag=$3; out=/var/log/runnerpool/microbench-$tag.log; B=/usr/local/lib/runnerpool/rp-bench
     # The production runner is noted per backend run: busy means its job was competing.
     prod() { pgrep -u 2001 -f Runner.Worker >/dev/null && echo busy || echo idle; }
+    # Each backend run first waits (up to 1 h) for the production runner to be idle.
+    wait_idle() { for _ in $(seq 360); do [ "$(prod)" = idle ] && return 0; sleep 10; done; return 1; }
     ev "microbench start $tag rounds=$rounds"
     for r in $(seq "$rounds"); do
       for k in host container vm; do
+        wait_idle || echo "== production runner still busy after 1 h; running anyway" >> "$out"
         echo "== round $r $k prod=$(prod) $(date -u +%FT%TZ)" >> "$out"
         case $k in
           host) runuser -u $U -- sh $B /home/$U/rp-bench-host >> "$out" 2>&1 || echo "RP-BENCH-FAILED" >> "$out" ;;
