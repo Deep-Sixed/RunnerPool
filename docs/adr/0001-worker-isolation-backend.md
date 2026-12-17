@@ -59,7 +59,7 @@ per-VM scratch disk as the upper layer of an overlay, and the image stays read-o
 | 1 | 6,470 s | 1.00× | |
 | 2 | 4,675 s | 1.38× | |
 | 3 | 2,706 s | 2.39× | 90 % of samples ≥ 90 °C, no throttling |
-| 4 | see [w4-saturation](../benchmarks/w4-saturation.md) | | |
+| 4 (4 jobs) | 2,999 s | 4.80 jobs/h (w3: 3.99) | jobs +34 to +44 %; 96 % of samples ≥ 90 °C; no throttling |
 
 Jobs run 16–29 % slower when sharing the machine.
 
@@ -67,8 +67,8 @@ Jobs run 16–29 % slower when sharing the machine.
 
 1. **Trusted workloads** (the owner's own repositories' branches, including OmniLink CI):
    use **rootless container workers (A)** as the default. They are proven on 13 real
-   jobs, start fastest, and are simplest to operate. Default concurrency comes from the
-   saturation result.
+   jobs, start fastest, and are simplest to operate. Default concurrency **3, maximum 4**,
+   following the saturation result.
 2. **Untrusted or higher-risk workloads** (public pull requests, if ever allowed;
    coding agents running generated code): use **microVM workers (B)**, which have a
    separate kernel and run under the jailer. Only once B has passed one real job and the
@@ -96,4 +96,3 @@ Jobs run 16–29 % slower when sharing the machine.
   memory, disk I/O and the lifecycle.
 - **A fair CPU and disk micro-benchmark** with the same binary in the host, a container
   and a microVM, on an idle P70.
-- **The w4 saturation result,** to set the default concurrency.

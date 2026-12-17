@@ -186,8 +186,9 @@ single-use JIT container workers on P70. The production runner was busy during e
 | w1-matrix | 1 | 6,470 s (107.8 min) | 1.00× | — | 85.0 / 92.9 °C | 6 % | none | 0 | [w1](benchmarks/w1-matrix.md) |
 | w2-matrix | 2 | 4,675 s (77.9 min) | 1.38× | +16 to +26 % (in parallel) | 87.9 / 92.9 °C (90.5 while 2 ran) | 35 % | none | 0 | [w2](benchmarks/w2-matrix.md) |
 | w3-matrix | 3 | 2,706 s (45.1 min) | **2.39×** | +19 to +29 % | 91.3 / 92.9 °C | 90 % | none | 0 | [w3](benchmarks/w3-matrix.md) |
+| w4-saturation | 4 (4 jobs) | 2,999 s (50.0 min) | 4.80 jobs/h (w3: 3.99) | +34 to +44 % | 91.5 / 92.9 °C | 96 % | none | 0 | [w4](benchmarks/w4-saturation.md) |
 
-Across 9 jobs on 9 single-use runners:
+Across 13 jobs on 13 single-use runners:
 
 - every job succeeded;
 - every exit was graceful;
@@ -196,7 +197,11 @@ Across 9 jobs on 9 single-use runners:
 
 Provisioning took 4.9–9.8 s per runner.
 
+**Recommended default for P70: 3 workers, at most 4.** Three matches the 3-job matrix with
+the best latency per pull request. Four adds about 20 % throughput when a backlog spans
+several runs, but every job then runs about 40 % slower. Use fewer on battery or when hot.
+The reasoning is in [w4-saturation](benchmarks/w4-saturation.md).
+
 **Open:**
 
-- the 4-job saturation run (needs the owner's go-ahead);
 - a real job in a microVM (needs a runner-label input on OmniLink's benchmark workflow).
