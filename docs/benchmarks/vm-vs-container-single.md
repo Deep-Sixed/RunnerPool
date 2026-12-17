@@ -86,7 +86,7 @@ follow-up.
 | | microVM | container |
 |---|---|---|
 | JIT config on the host | secret drive shredded 12.4 s after start | env file deleted once the container exists (a few seconds) |
-| JIT config inside the worker | in the listener's environment for the job's lifetime, on the guest | in the listener's environment for the job's lifetime, in the container |
+| JIT config inside the worker | written by the runner to files in its own directory, readable by the job (same in both; see below) | same |
 | Runner exit | `listener exit=0`, guest powered off after 2,558.6 s | `exited/0` (graceful), cleanup 0.10 s |
 | Teardown | jail, cgroup, netns removed (`cleanup jail=0 cgroup=0`) | container removed by `--rm`, env file already gone (`container=no envfile=no`) |
 | Leftovers after `runnerpool-bench stop` | 0 processes, jails, cgroups, JIT files, units, registrations | 0 containers, registration files, units, registrations |
@@ -99,11 +99,14 @@ follow-up.
   18 s, and about 3 GB less host memory.
 - **MicroVMs give the stronger boundary.** The job runs on its own guest kernel, behind
   Firecracker's jailer and seccomp, rather than on the shared WSL kernel.
-- **Credential handling is about the same.** Both backends keep the runner credential off
-  the host within seconds. In both, the listener holds it in its environment for the whole
-  job, where the job, which runs as the same user, can probably read it. This was not
-  tested. The credential is a single-use JIT config for that one runner. Dropping it from
-  the listener's environment after start is a follow-up for both backends.
+- **Credential handling is the same.** Both backends keep the runner credential off the
+  host within seconds. Inside the worker, the job can read it in both. The GitHub runner
+  (v2.339.0, `Runner.Listener/Runner.cs`) decodes the JIT config at start and writes the
+  runner's settings and credentials, including its private RSA key, to files in its own
+  directory. Job steps run as the same user, so they can read them. RunnerPool cannot
+  change this. It limits what the credential is worth instead: it belongs to one
+  single-use runner with one label, and that runner's registration is deleted when the
+  worker is destroyed. See [ADR 0001](../adr/0001-worker-isolation-backend.md).
 - For **trusted jobs** (OmniLink's own branches), containers are the better fit on P70.
 - For **untrusted public pull requests**, only the microVM is a candidate. It is not yet
   validated for that use: see the open items in

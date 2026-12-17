@@ -49,7 +49,7 @@ per-VM scratch disk as the upper layer of an overlay, and the image stays read-o
 | Leftovers after runs | 0 | 0 (after three teardown bugs were fixed) |
 | Kernel shared with the host | **yes** (the WSL kernel) | **no** (guest kernel 6.1; host-side KVM via nested virtualization) |
 | Egress policy | public only; verified | public only; verified, including two VMs at once |
-| Credential exposure | host: env file (0600), deleted within seconds. Worker: listener's environment for the whole job | host: one-time read-only drive, shredded 9–12 s after start. Worker: listener's environment for the whole job. Neither puts it on a command line |
+| Credential exposure | host: env file (0600), deleted within seconds. Worker: readable by the job (see below) | host: one-time read-only drive, shredded 9–12 s after start. Worker: readable by the job (see below). Neither puts it on a command line |
 | CI toolchain (bubblewrap, Python, runner, HTTPS) | verified on real jobs | verified on a real job (bubblewrap needed `pivot_root`) |
 | Per-worker overhead | negligible | about 1.5 s boot/shutdown; 1.7 GB image (shared, read-only) |
 | Operational complexity | low | higher: jailer, per-VM namespaces, image builds, teardown edge cases |
@@ -81,6 +81,31 @@ Jobs run 16–29 % slower when sharing the machine.
    `runnerpool-vm`), `autoscale … container|vm`, and the same events, report and residue
    checks for both. More backends can be added later.
 
+## The runner credential inside a worker
+
+Checked in the GitHub runner's source for v2.339.0, the version both backends run:
+
+- `Runner.Listener/CommandSettings.cs` reads `ACTIONS_RUNNER_INPUT_JITCONFIG` and removes it
+  from its environment, so `Runner.Worker` and the job's steps do not inherit it.
+- `Runner.Listener/Runner.cs` then decodes the JIT config and writes each entry to a file in
+  the runner's root directory (`.runner`, `.credentials`, `.credentials_rsaparams`). These
+  include the private key the runner signs its session with.
+- Job steps run as the same user as the listener, so a job can read those files. The
+  original environment block in `/proc/<listener>/environ` is readable too. Making the
+  listener binary execute-only, which would make it non-dumpable, would close the second
+  path but not the first.
+
+The same holds on GitHub-hosted runners: a job can always read its own runner's
+credentials. So RunnerPool limits what they are worth rather than hiding them:
+
+- each worker is a **single-use JIT runner** that GitHub gives one job;
+- it carries **one label**, with no defaults;
+- its **registration is deleted** and the worker destroyed when the job ends;
+- **the host never keeps a copy**: the env file or secret drive is gone within seconds.
+
+What a stolen credential could still do during the job, such as keep that runner's session
+open, is limited to that one registration.
+
 ## Consequences
 
 - **Production CI:** OmniLink CI could move to container banks once the owner approves;
@@ -98,9 +123,12 @@ Jobs run 16–29 % slower when sharing the machine.
 - ~~One real OmniLink job in a microVM against the same job in a container.~~ Done
   2026-12-17. Both succeeded; the microVM took 22 % longer and about 3 GB more host
   memory. See [vm-vs-container-single](../benchmarks/vm-vs-container-single.md).
-- **MicroVM memory:** a balloon device or smaller VMs, so that guest page cache does not
-  hold host memory; then re-check how many VMs fit the 12 GiB pool.
-- **Runner credential inside the worker:** drop the JIT config from the listener's
-  environment after start, for both backends, and test that a job cannot read it.
+- **MicroVM memory:** a balloon with free page reporting is now on by default. In a
+  synthetic test it gave 1.3–3.3 GB back to the host
+  ([Phase 1E step 8](../phase-1e-firecracker.md)). Still to do: a real job with it, and
+  possibly the optional page-cache trim, then re-check how many VMs fit the 12 GiB pool.
+- ~~Runner credential inside the worker.~~ Settled 2026-12-17: it cannot be hidden from
+  the job (see "The runner credential inside a worker" below), so the controls are
+  single use, one label and deletion with the worker.
 - **A fair CPU and disk micro-benchmark** with the same binary in the host, a container
   and a microVM, on an idle P70.

@@ -255,12 +255,53 @@ The same job in a container right after took 2,091 s, so the microVM was 22 % sl
 held about 3 GB more host memory. Details:
 [vm-vs-container-single](benchmarks/vm-vs-container-single.md).
 
+## Step 8: giving guest memory back to the host (2026-12-17)
+
+In the real job, the microVM held about 3 GB more host memory than a container.
+Firecracker keeps every page the guest has touched, even after the guest frees it.
+
+**Change.** Each VM now gets a virtio balloon that stays deflated (amount 0), with **free
+page reporting** on. The guest kernel (6.1.102, balloon and page reporting built in)
+reports freed pages, and Firecracker releases them on the host. `RP_VM_BALLOON=0` turns it
+off.
+
+**Optional cache trim.** Free page reporting cannot return page cache, because to the
+guest that memory is in use. With `RP_VM_TRIM_MB=N`, a root loop in the guest drops clean
+page cache every 30 s once it exceeds N MiB. The job cannot stop it. It is **off by
+default** until a real job shows what it costs: files the job reads again come back from
+the host's page cache, through virtio.
+
+**Measured** with the `rp-bench` workload in a 3 vCPU, 5 GiB VM. Host memory is the VM
+cgroup's `memory.current`, recorded at markers the guest prints. The production runner was
+busy, which affects the timings but not the memory:
+
+| Point in the run | balloon off | balloon on | balloon on, trim 256 MiB |
+|---|---|---|---|
+| after disk tests | 3,660 MB | 2,710 MB | — |
+| after allocating and freeing 2 GB | 4,455 MB | 3,970 MB | 3,713 MB |
+| 5 s later (guest cache 834 / 834 / 158 MB) | 4,453 MB | **2,696 MB** | 2,859 MB |
+| after the guest drops its cache | 4,426 MB | **1,160 MB** | 1,983 MB |
+
+- **Without the balloon, nothing comes back.** The VM stays at about 4.4 GB after the
+  guest has freed almost everything.
+- **With it, freed memory comes back within seconds.** This was 1.3–1.8 GB in this
+  workload, and about 3.3 GB once the cache was dropped.
+- **Timing varies.** Reporting is asynchronous, in 2 MB or larger blocks, which explains
+  the spread between runs.
+- **Next:** a real job with the balloon on, and one with trim on, compared against the
+  2,541 s and 7.5 GB of [vm1-single](benchmarks/vm-vs-container-single.md).
+
+**Metrics.** The sampler now records `vm_cpu_pct`, `vm_mem_mb` and `vms` from the
+`runnerpool-vm` cgroup. The report counts microVM spawns and checks microVM units, jails,
+cgroups and `rp-v-*` registrations for leftovers.
+
 ## Not done yet
 
-1. **A fair CPU and disk comparison** (same binary, several runs, idle host), to separate
-   nested-virtualisation cost from the disk path.
-2. **Guest memory:** a balloon device or smaller VMs; Firecracker keeps memory the guest
-   has touched.
-3. **Sample the `runnerpool-vm` cgroup** in the metrics sampler, as is already done for the
-   container pool.
-4. **Drop the JIT config from the listener's environment** after start (both backends).
+1. **A fair CPU and disk comparison** (`runnerpool microbench`, the same `rp-bench` on the
+   host, in a container and in a microVM, on an idle P70). Running.
+2. **A real job with the balloon on**, and one with the cache trim on, to measure memory
+   and run time.
+3. ~~Sample the `runnerpool-vm` cgroup in the metrics sampler.~~ Done (step 8).
+4. ~~Drop the JIT config from the listener's environment.~~ Not possible: see
+   [ADR 0001](adr/0001-worker-isolation-backend.md), "The runner credential inside a
+   worker".
