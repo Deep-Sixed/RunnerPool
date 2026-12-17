@@ -297,7 +297,10 @@ busy, which affects the timings but not the memory:
 - **Cache trim on a real job** (vm3-trim, `VM_TRIM_MB=1024`): VM memory mean / peak 3,610 /
   4,054 MB, against 4,255 / 5,243 MB with the balloon alone and 2,505 / 3,211 MB for a
   container. The run time (2,784 s) is inconclusive: the production runner was busy for
-  about 65 % of it. The trim stays opt-in. Next: a 4 GiB VM, and an idle repeat.
+  about 65 % of it. The trim stays opt-in.
+- **A 4 GiB VM on a real job** (vm4-4gib): passed with no out-of-memory events, in
+  2,497 s even with production busy throughout (5 GiB with production idle: 2,465 s).
+  Memory mean / peak 3,717 / 4,344 MB. **`VM_MEM` now defaults to 4096.**
 
 **Metrics.** The sampler now records `vm_cpu_pct`, `vm_mem_mb` and `vms` from the
 `runnerpool-vm` cgroup. The report counts microVM spawns and checks microVM units, jails,
@@ -310,8 +313,8 @@ cgroups and `rp-v-*` registrations for leftovers.
    measured against the default Sync engine: no meaningful gain, so Sync stays the
    default (details in the same document).
 2. ~~A real job with the balloon on.~~ Done: no memory saving during the job (above).
-   The cache trim (vm3-trim) cut the peak by 1.2 GB to 4.05 GB. Next: **a 4 GiB VM**
-   (`VM_MEM=4096`), and an idle repeat to settle the trim's run-time cost.
+   The cache trim (vm3-trim) cut the peak by 1.2 GB to 4.05 GB. A 4 GiB VM (vm4-4gib)
+   held 4.34 GB at peak with no loss of speed and is now the default.
 3. ~~Sample the `runnerpool-vm` cgroup in the metrics sampler.~~ Done (step 8).
 4. ~~Drop the JIT config from the listener's environment.~~ Not possible: see
    [ADR 0001](adr/0001-worker-isolation-backend.md), "The runner credential inside a

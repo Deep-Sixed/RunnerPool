@@ -191,3 +191,36 @@ All four columns are single runs:
 - **One idle run** to settle the trim's run-time cost.
 
 The trim stays opt-in: `VM_TRIM_MB` defaults to 0.
+
+## Follow-up: vm4-4gib, the same job in a 4 GiB microVM (2026-12-17)
+
+OmniLink run 50085174593, the same `test (3.12, slot 1)` job, on microVM
+`rp-v-101223-8833` (3 vCPU, **4,096 MiB**; balloon on, trim off). The job ran from
+15:12:38 to 15:54:15 UTC. **The production runner was busy for the whole job**: `test
+(3.13)` until about 15:28:58, then another `test (3.13)` from 15:28:59.
+
+All columns are single runs:
+
+| | **vm4-4gib** | vm3-trim | vm2-balloon | ct1-single (container) |
+|---|---|---|---|---|
+| VM size, settings | **4 GiB, balloon** | 5 GiB, balloon + trim 1 GiB | 5 GiB, balloon | 5 GiB limit |
+| Production runner | **busy 100 %** | busy ~65 % | idle | busy |
+| Job run time | **2,497 s** | 2,784 s | 2,465 s | 2,091 s |
+| `pytest` | **2,333 s** | 2,552 s | 2,312 s | 1,934 s |
+| Worker memory, mean / peak | **3,717 / 4,344 MB** | 3,610 / 4,054 MB | 4,255 / 5,243 MB | 2,505 / 3,211 MB |
+| Out-of-memory events in the guest | **0** | 0 | 0 | 0 |
+| Provisioning | **16.0 s** | 21.0 s | 13.3 s | 7.1 s |
+| Leftovers | **0** | 0 | 0 | 0 |
+
+- **4 GiB is enough.** The suite passed with no out-of-memory events. The run time matches
+  the 5 GiB balloon run, which had an idle production runner, even though production was
+  busy throughout this one.
+- **It caps memory predictably.** The VM settles at its size plus Firecracker's overhead,
+  about 4.26 GB. The peak is 0.9 GB below the 5 GiB runs, and the mean is the same as with
+  the trim, without the trim's re-reads.
+- **It is still about 1.1 GB above the container's peak** (3.2 GB). A container is only
+  charged for what the job uses. A VM is charged for whatever its guest fills.
+- **Pool fit:** at 12 GiB, two 4 GiB VMs (about 8.7 GB) fit with room to spare. Three
+  would not, so `VM_MAX=2` stays.
+- **Default changed:** `VM_MEM` is now 4096. The trim stays opt-in. Combining 4 GiB with
+  a trim, or trying 3 GiB, are possible next steps but not needed now.

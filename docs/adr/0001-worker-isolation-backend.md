@@ -43,7 +43,7 @@ per-VM scratch disk as the upper layer of an overlay, and the image stays read-o
 |---|---|---|
 | Real OmniLink jobs run | 14 on 14 single-use runners (w1–w4, ct1-single), all succeeded | **1** (vm1-single), succeeded, all steps |
 | Same job, back to back (`test (3.12)`, [comparison](../benchmarks/vm-vs-container-single.md)) | **2,091 s**; `pytest` 1,934 s | **2,541 s (+22 %)**; `pytest` 2,361 s |
-| Worker memory on that job, mean / peak | 2.5 / 3.2 GB (pool cgroup) | 4.3 / 5.2 GB with the balloon (VM cgroup; the guest fills its 5 GiB with page cache) |
+| Worker memory on that job, mean / peak | 2.5 / 3.2 GB (pool cgroup) | 4.3 / 5.2 GB at 5 GiB; 3.7 / 4.3 GB at 4 GiB, the new default (VM cgroup; the guest fills its memory with page cache) |
 | Provision (registration request → online on GitHub) | 4.9–9.8 s (7.1 s in ct1-single) | 17.2–18.2 s (includes formatting the scratch disk) |
 | Graceful stop / cleanup | 2.0 s, exit 0 / 0.11 s | 3.7 s (cgroup.kill; no state to keep) / clean |
 | Leftovers after runs | 0 | 0 (after three teardown bugs were fixed) |
@@ -127,8 +127,9 @@ open, is limited to that one registration.
   1.3–3.3 GB in synthetic tests, but nothing during a real job: the VM filled its 5 GiB
   with page cache and stayed there (vm2-balloon). The opt-in cache trim
   (`VM_TRIM_MB=1024`) cut the real job's peak to 4.05 GB (vm3-trim); its run-time cost
-  is still unclear because production was busy. Next: a 4 GiB VM, aiming at the
-  container's 3.2 GB peak. Then re-check how many VMs fit the 12 GiB pool.
+  is still unclear because production was busy. A 4 GiB VM (vm4-4gib) passed with no
+  out-of-memory events and no loss of speed, at a 4.34 GB peak. It is now the default, and
+  two VMs fit the 12 GiB pool. That is still about 1.1 GB above a container.
 - ~~Runner credential inside the worker.~~ Settled 2026-12-17: it cannot be hidden from
   the job (see "The runner credential inside a worker" below), so the controls are
   single use, one label and deletion with the worker.

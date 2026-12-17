@@ -34,7 +34,7 @@ CONF=/etc/runnerpool/runnerpool.conf
 [ -r "$CONF" ] && . "$CONF"
 : "${REPO:?set REPO=owner/name in $CONF}"; : "${LABEL:=runnerpool-exp}"; : "${MAX:=4}"
 # MicroVM workers (Phase 1E): their own label, so container benchmarks never hand jobs to VMs.
-: "${LABEL_VM:=runnerpool-vm}"; : "${VM_MAX:=2}"; : "${VM_VCPU:=3}"; : "${VM_MEM:=5120}"; : "${VM_SCRATCH:=20}"
+: "${LABEL_VM:=runnerpool-vm}"; : "${VM_MAX:=2}"; : "${VM_VCPU:=3}"; : "${VM_MEM:=4096}"; : "${VM_SCRATCH:=20}"
 # VM_TRIM_MB: guest drops clean page cache above this many MiB (0 = off); see runnerpool-fc-runner.
 : "${VM_TRIM_MB:=0}"
 U=rp-worker; UID_=2002
