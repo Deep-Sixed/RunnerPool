@@ -210,4 +210,8 @@ The reasoning is in [w4-saturation](benchmarks/w4-saturation.md).
 
 **Open:**
 
-- a real job in a microVM (needs a runner-label input on OmniLink's benchmark workflow).
+- ~~a real job in a microVM~~ done 2026-12-17: the same `test (3.12)` job succeeded in a
+  microVM in 2,541 s and in a container in 2,091 s; the microVM was 22 % slower and used
+  about 3 GB more host memory. See
+  [vm-vs-container-single](benchmarks/vm-vs-container-single.md) and
+  [ADR 0001](adr/0001-worker-isolation-backend.md).

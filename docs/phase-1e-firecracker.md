@@ -237,13 +237,30 @@ microVM workers, via the new `runnerpool stop-vms`. With nothing queued it start
 and exited after its 30 s idle limit (02:43:45–02:44:23). The Windows bench wrapper takes
 `-Kind vm`.
 
+## Step 7: a real OmniLink job in a microVM (2026-12-17)
+
+OmniLink run 49978250538, `runnerpool-bench` with profile `single` and `runner_label`
+`runnerpool-vm`, ran `test (3.12, slot 1)` on microVM `rp-v-234608-27898` (3 vCPU,
+5,120 MiB, 20 GiB scratch disk). It used `autoscale 1 300 vm`.
+
+| Step | Result |
+|---|---|
+| Queue → runner online | 18.2 s provisioning; job started 32 s after dispatch |
+| Secret drive | shredded 12.4 s after start |
+| Job | **success, every step**, 2,541 s (42.4 min), including the bubblewrap-based tests |
+| End | `listener exit=0`, guest powered off after 2,558.6 s; `cleanup jail=0 cgroup=0` |
+| After `runnerpool-bench stop` | 0 Firecracker or `rp-vm` processes, jails, cgroups, JIT files, units or registrations |
+
+The same job in a container right after took 2,091 s, so the microVM was 22 % slower and
+held about 3 GB more host memory. Details:
+[vm-vs-container-single](benchmarks/vm-vs-container-single.md).
+
 ## Not done yet
 
-1. **One real OmniLink job in a microVM** (`jit` mode, about 3 vCPU and 5 GiB, 20 GiB
-   scratch), compared with a container worker. The runner image, controller hook and
-   lifecycle are ready. Routing a job to `runnerpool-vm` needs the benchmark workflow to
-   accept a runner label as an input: draft PR Deep-Sixed/OmniLink#82 adds a
-   `runner_label` input (`runnerpool-exp` or `runnerpool-vm`) and a `single` profile,
-   for review.
-2. **A fair CPU and disk comparison** (same binary, several runs, idle host), then one
-   real OmniLink job in a microVM measured against a container worker.
+1. **A fair CPU and disk comparison** (same binary, several runs, idle host), to separate
+   nested-virtualisation cost from the disk path.
+2. **Guest memory:** a balloon device or smaller VMs; Firecracker keeps memory the guest
+   has touched.
+3. **Sample the `runnerpool-vm` cgroup** in the metrics sampler, as is already done for the
+   container pool.
+4. **Drop the JIT config from the listener's environment** after start (both backends).

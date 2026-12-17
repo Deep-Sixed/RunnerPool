@@ -41,14 +41,16 @@ per-VM scratch disk as the upper layer of an overlay, and the image stays read-o
 
 | | A. Container | B. MicroVM |
 |---|---|---|
-| Real OmniLink jobs run | 13 on 13 single-use runners (w1–w4), all succeeded | **not yet** |
-| Provision (registration request → online on GitHub) | 4.9–9.8 s | 17.2 s (1 vCPU; includes formatting the scratch disk) |
+| Real OmniLink jobs run | 14 on 14 single-use runners (w1–w4, ct1-single), all succeeded | **1** (vm1-single), succeeded, all steps |
+| Same job, back to back (`test (3.12)`, [comparison](../benchmarks/vm-vs-container-single.md)) | **2,091 s**; `pytest` 1,934 s | **2,541 s (+22 %)**; `pytest` 2,361 s |
+| Host memory while running that job (WSL, mean) | 4.4 GB | 7.5 GB (+3.1 GB: guest memory is not returned) |
+| Provision (registration request → online on GitHub) | 4.9–9.8 s (7.1 s in ct1-single) | 17.2–18.2 s (includes formatting the scratch disk) |
 | Graceful stop / cleanup | 2.0 s, exit 0 / 0.11 s | 3.7 s (cgroup.kill; no state to keep) / clean |
 | Leftovers after runs | 0 | 0 (after three teardown bugs were fixed) |
 | Kernel shared with the host | **yes** (the WSL kernel) | **no** (guest kernel 6.1; host-side KVM via nested virtualization) |
 | Egress policy | public only; verified | public only; verified, including two VMs at once |
-| Credential exposure | env file (0600, deleted at start) and process environment | one-time read-only drive, shredded after use; never on a command line |
-| CI toolchain (bubblewrap, Python, runner, HTTPS) | verified on real jobs | verified in test mode (bubblewrap needed `pivot_root`) |
+| Credential exposure | host: env file (0600), deleted within seconds. Worker: listener's environment for the whole job | host: one-time read-only drive, shredded 9–12 s after start. Worker: listener's environment for the whole job. Neither puts it on a command line |
+| CI toolchain (bubblewrap, Python, runner, HTTPS) | verified on real jobs | verified on a real job (bubblewrap needed `pivot_root`) |
 | Per-worker overhead | negligible | about 1.5 s boot/shutdown; 1.7 GB image (shared, read-only) |
 | Operational complexity | low | higher: jailer, per-VM namespaces, image builds, teardown edge cases |
 
@@ -73,7 +75,7 @@ Jobs run 16–29 % slower when sharing the machine.
 2. **Untrusted or higher-risk workloads** (public pull requests, if ever allowed;
    coding agents running generated code): use **microVM workers (B)**, which have a
    separate kernel and run under the jailer. Only once B has passed one real job and the
-   comparison below. Until then, untrusted public pull requests stay on GitHub-hosted
+   comparison (both done; see the evidence above) **and** the items under Open below. Until then, untrusted public pull requests stay on GitHub-hosted
    runners, as the owner required.
 3. **Keep the interface backend-neutral:** one label per bank (`runnerpool-exp`,
    `runnerpool-vm`), `autoscale … container|vm`, and the same events, report and residue
@@ -86,14 +88,19 @@ Jobs run 16–29 % slower when sharing the machine.
   drain problem from Phase 1A: an ephemeral runner finishes its job and is simply not
   replaced.
 - **MicroVM cost:** heavier to run on this laptop because of nested KVM, a 1.7 GB image
-  and slower provisioning. That is acceptable where isolation matters more than seconds.
+  and slower provisioning. Measured on one real job: 22 % longer and about 3 GB more
+  host memory than a container. That is acceptable where isolation matters more than seconds.
 - **Heat:** with 3 or more workers P70 runs at 90–93 °C. Limits on concurrency and the
   battery/thermal policy remain owner decisions.
 
 ## Open (before this ADR can be Accepted)
 
-- **One real OmniLink job in a microVM** against the same job in a container (needs the
-  `runner_label` input from OmniLink#82 and the owner's go-ahead). Compare run time, CPU,
-  memory, disk I/O and the lifecycle.
+- ~~One real OmniLink job in a microVM against the same job in a container.~~ Done
+  2026-12-17. Both succeeded; the microVM took 22 % longer and about 3 GB more host
+  memory. See [vm-vs-container-single](../benchmarks/vm-vs-container-single.md).
+- **MicroVM memory:** a balloon device or smaller VMs, so that guest page cache does not
+  hold host memory; then re-check how many VMs fit the 12 GiB pool.
+- **Runner credential inside the worker:** drop the JIT config from the listener's
+  environment after start, for both backends, and test that a job cannot read it.
 - **A fair CPU and disk micro-benchmark** with the same binary in the host, a container
   and a microVM, on an idle P70.
