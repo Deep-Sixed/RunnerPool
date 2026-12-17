@@ -225,15 +225,18 @@ it.
    equally have interrupted `shred`. VM units now use `KillMode=mixed`, and the liveness
    check uses only shell builtins.
 
-**Improvement noted:** the secret drive stays in the jail until teardown. The launcher
-could shred it as soon as the runner is online.
+**Improvement (code ready, not yet tested on P70):** the secret drive stayed in the jail
+until teardown. The launcher now watches the guest console and shreds the drive as soon as
+stage 2 has read it. The guest does not need the drive again; the listener keeps the
+config in its environment. It will be tested once the saturation benchmark has finished.
 
 ## Not done yet
 
 1. **One real OmniLink job in a microVM** (`jit` mode, about 3 vCPU and 5 GiB, 20 GiB
    scratch), compared with a container worker. The runner image, controller hook and
    lifecycle are ready. Routing a job to `runnerpool-vm` needs the benchmark workflow to
-   accept a runner label as an input, which is a small OmniLink change that needs your
-   approval.
+   accept a runner label as an input: draft PR Deep-Sixed/OmniLink#82 adds a
+   `runner_label` input (`runnerpool-exp` or `runnerpool-vm`) and a `single` profile,
+   for review.
 2. **A fair CPU and disk comparison** (same binary, several runs, idle host), then one
    real OmniLink job in a microVM measured against a container worker.

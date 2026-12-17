@@ -114,5 +114,13 @@ for _ in $(seq 100); do   # up to 5 s for the PID file (or the VM's cgroup) to s
 done
 [ -n "$FCPID" ] || { wait "$JPID"; ev "$ID jailer failed rc=$?: $(tail -5 "$R/serial.log" | tr '\n' ' ')"; exit 1; }
 # Wait for the VM (bounded by 1 h); `sleep & wait` keeps signals responsive.
-for _ in $(seq 7200); do cg_live || break; sleep 0.5 & wait $!; done
+for _ in $(seq 7200); do
+  cg_live || break
+  # Shred the one-time secret drive as soon as the guest has read it (stage 2 logs
+  # "starting listener" or, in test mode, the first check), not only at teardown.
+  if [ -e "$R/secret.img" ] && grep -aqE 'RP-RUNNER (starting listener|uid as runner)' "$R/serial.log" 2>/dev/null; then
+    shred -u "$R/secret.img" && ev "$ID secret drive shredded after the guest read it ($(( ($(date +%s%N) - s) / 1000000 )) ms after start)"
+  fi
+  sleep 0.5 & wait $!
+done
 ev "$ID vm exited wall_ms=$(( ($(date +%s%N) - s) / 1000000 ))"
