@@ -125,9 +125,10 @@ open, is limited to that one registration.
   memory. See [vm-vs-container-single](../benchmarks/vm-vs-container-single.md).
 - **MicroVM memory:** the balloon with free page reporting is on by default. It returns
   1.3–3.3 GB in synthetic tests, but nothing during a real job: the VM filled its 5 GiB
-  with page cache and stayed there (vm2-balloon). Next: a real job with the cache trim,
-  or a 4 GiB VM, aiming at the container's 3.2 GB peak. Then re-check how many VMs fit
-  the 12 GiB pool.
+  with page cache and stayed there (vm2-balloon). The opt-in cache trim
+  (`VM_TRIM_MB=1024`) cut the real job's peak to 4.05 GB (vm3-trim); its run-time cost
+  is still unclear because production was busy. Next: a 4 GiB VM, aiming at the
+  container's 3.2 GB peak. Then re-check how many VMs fit the 12 GiB pool.
 - ~~Runner credential inside the worker.~~ Settled 2026-12-17: it cannot be hidden from
   the job (see "The runner credential inside a worker" below), so the controls are
   single use, one label and deletion with the worker.

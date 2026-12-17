@@ -151,3 +151,43 @@ All three columns are single runs:
   against 7,532 MB in vm1-single. It also counts swap, the idle Podman pool, the
   production runner and other WSL activity, which differed between the runs. The new
   `vm_mem_mb` column measures the VM itself.
+
+## Follow-up: vm3-trim, the same job with the cache trim on (2026-12-17)
+
+OmniLink run 50062049710, the same `test (3.12, slot 1)` job, on microVM
+`rp-v-081824-14982` (3 vCPU, 5,120 MiB). The balloon was on, and the guest dropped its
+clean page cache every 30 s once it exceeded 1,024 MiB (`VM_TRIM_MB=1024`). The job ran
+from 13:18:44 to 14:05:08 UTC. **The production runner was busy for about 30 of its 46
+minutes**: `test (3.12)` from 13:11:28 to 13:46:06, then again from 14:02:42.
+
+All four columns are single runs:
+
+| | vm2-balloon | **vm3-trim** | vm1-single | ct1-single (container) |
+|---|---|---|---|---|
+| Production runner | idle | **busy ~65 %** | busy | busy |
+| Job run time | 2,465 s | **2,784 s** | 2,541 s | 2,091 s |
+| `pytest` | 2,312 s | **2,552 s** | 2,361 s | 1,934 s |
+| `setup-python` / `pip` / `playwright` / `setup-node` | 22 / 69 / 25 / 14 s | **46 / 89 / 32 / 27 s** | 34 / 75 / 25 / 19 s | 23 / 71 / 23 / 16 s |
+| Worker memory, mean / peak | 4,255 / 5,243 MB | **3,610 / 4,054 MB** | not sampled | 2,505 / 3,211 MB |
+| Provisioning | 13.3 s | **21.0 s** | 18.2 s | 7.1 s |
+| Leftovers | 0 | **0** | 0 | 0 |
+
+**Memory: the trim works, but only partly.**
+- The peak fell by 1.2 GB (5,243 → 4,054 MB) and the mean by 0.65 GB.
+- In 10-minute steps, the VM stayed at 3.7–3.9 GB instead of 4.8–5.1 GB.
+- That is still about 0.8 GB above the container's peak. The rest is the job's own
+  memory, plus up to 1 GiB of cache the trim allows, plus whatever builds up in 30 s.
+
+**Run time: inconclusive.**
+- The job took 13 % longer than vm2-balloon, but the production runner was busy for most
+  of it.
+- The setup steps were all much slower too, and they run in the first minutes, before the
+  guest cache can have reached 1 GiB. So host load explains much of the difference.
+- One run cannot separate load from the cost of re-reading dropped files.
+
+**Next:**
+- **A 4 GiB VM** (`VM_MEM=4096`). It caps memory directly, and the job's working set fits
+  in the container's 3.2 GB peak.
+- **One idle run** to settle the trim's run-time cost.
+
+The trim stays opt-in: `VM_TRIM_MB` defaults to 0.
