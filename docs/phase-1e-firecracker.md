@@ -81,7 +81,7 @@ so the design avoids it.
 | Uplink ready | 22 ms after starting slirp4netns |
 | First public connection | 0.03 s after init |
 | 1.1.1.1:443, DNS for github.com, github.com:443 | reachable |
-| LAN gateway, Tailscale 100.100.100.100, slirp host gateway, this host's address | **blocked** |
+| LAN gateway, the Tailscale service address, slirp host gateway, this host's address | **blocked** |
 | Host egress counters (uid 2003) | rejects counted on the local-address and private-range rules |
 | VM | exit 0; 19.8 s including about 18 s of network tests |
 | Cleanup | 0 processes, 0 jail directories, 0 cgroups |
