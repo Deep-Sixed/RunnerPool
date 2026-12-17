@@ -7,6 +7,7 @@
 # Memory: a virtio balloon with free page reporting (RP_VM_BALLOON=0 turns it off), so memory
 # the guest frees goes back to the host instead of staying with Firecracker. RP_VM_TRIM_MB=N
 # (default 0, off) also has the guest drop clean page cache above N MiB every 30 s.
+# RP_VM_IO=Async uses io_uring for the scratch disk (Firecracker's default engine is Sync).
 # Network: per-VM user+net namespace owned by rp-vm, NAT inside it only, slirp4netns as uid
 # 2003 as the uplink, so the host's RunnerPool egress rules apply (public hosts only).
 # Drives: vda runner image (read-only), vdb one-time secret (read-only, shredded after exit),
@@ -100,7 +101,8 @@ cat > "$R/vm.json" <<EOF
   "drives": [
     { "drive_id": "rootfs",  "path_on_host": "/rootfs.ext4",  "is_root_device": true,  "is_read_only": true },
     { "drive_id": "secret",  "path_on_host": "/secret.img",   "is_root_device": false, "is_read_only": true },
-    { "drive_id": "scratch", "path_on_host": "/scratch.ext4", "is_root_device": false, "is_read_only": false } ],
+    { "drive_id": "scratch", "path_on_host": "/scratch.ext4", "is_root_device": false, "is_read_only": false,
+      "io_engine": "${RP_VM_IO:-Sync}" } ],
   "network-interfaces": [ { "iface_id": "eth0", "guest_mac": "06:00:AC:1E:00:02", "host_dev_name": "fc0" } ],
   "machine-config": { "vcpu_count": $VCPU, "mem_size_mib": $MEM }$BALLOON }
 EOF
@@ -110,7 +112,7 @@ echo "+cpu +memory +pids" > /sys/fs/cgroup/runnerpool-vm/cgroup.subtree_control 
 # Aggregate cap for all microVMs, the same as the container pool's (user@2002): 6 CPUs, 12 GiB.
 echo "${RP_VM_POOL_CPU:-600000} 100000" > /sys/fs/cgroup/runnerpool-vm/cpu.max
 echo "${RP_VM_POOL_MEM:-12G}" > /sys/fs/cgroup/runnerpool-vm/memory.max
-ev "$ID start mode=$MODE vcpu=$VCPU mem=${MEM}MiB scratch=${SCR}GiB balloon=${RP_VM_BALLOON:-1} trim_mb=${RP_VM_TRIM_MB:-0}"
+ev "$ID start mode=$MODE vcpu=$VCPU mem=${MEM}MiB scratch=${SCR}GiB balloon=${RP_VM_BALLOON:-1} trim_mb=${RP_VM_TRIM_MB:-0} io=${RP_VM_IO:-Sync}"
 s=$(date +%s%N)
 # With --new-pid-ns the jailer forks Firecracker into a new PID namespace and writes its host
 # PID to firecracker.pid in the jail; the serial console goes to serial.log.

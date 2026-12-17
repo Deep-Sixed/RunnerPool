@@ -57,7 +57,9 @@ Likely causes. These were not measured separately:
   That image is a file inside the WSL disk, which is in turn a VHDX on Windows. Every write
   goes through virtio-blk and two filesystems.
 
-A fair CPU and disk micro-benchmark on an idle P70 would separate these. It is still open.
+The micro-benchmark [microbench-mb2](microbench-mb2.md) separated these afterwards. CPU
+work runs at the same speed. The microVM pays for first-touch memory (about 3×), process
+start-up (about 1.5×) and fsync-heavy writes (4–7×).
 
 **The microVM also held about 3 GB more host memory** (mean 7.5 GB vs 4.4 GB used in WSL).
 Firecracker does not hand guest memory back to the host once the guest has touched it, for

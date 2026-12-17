@@ -130,5 +130,8 @@ open, is limited to that one registration.
 - ~~Runner credential inside the worker.~~ Settled 2026-12-17: it cannot be hidden from
   the job (see "The runner credential inside a worker" below), so the controls are
   single use, one label and deletion with the worker.
-- **A fair CPU and disk micro-benchmark** with the same binary in the host, a container
-  and a microVM, on an idle P70.
+- ~~A fair CPU and disk micro-benchmark.~~ Done 2026-12-17
+  ([microbench-mb2](../benchmarks/microbench-mb2.md)). CPU work runs at the same speed
+  in all three. The microVM is slower at first-touch memory (about 3×), at starting
+  processes (about 1.5×) and at fsync-heavy writes (4–7×), which explains the 22 % on
+  the real job. Follow-up: the async block engine and huge pages.

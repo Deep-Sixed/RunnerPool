@@ -297,8 +297,9 @@ cgroups and `rp-v-*` registrations for leftovers.
 
 ## Not done yet
 
-1. **A fair CPU and disk comparison** (`runnerpool microbench`, the same `rp-bench` on the
-   host, in a container and in a microVM, on an idle P70). Running.
+1. ~~A fair CPU and disk comparison.~~ Done: see
+   [microbench-mb2](benchmarks/microbench-mb2.md). Next: measure `RP_VM_IO=Async`
+   (io_uring for the scratch disk) against the default Sync engine.
 2. **A real job with the balloon on**, and one with the cache trim on, to measure memory
    and run time.
 3. ~~Sample the `runnerpool-vm` cgroup in the metrics sampler.~~ Done (step 8).
