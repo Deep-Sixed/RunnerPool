@@ -3,3 +3,10 @@
 REPO=owner/repo
 LABEL=runnerpool-exp
 MAX=4
+# MicroVM workers (optional; defaults shown)
+#LABEL_VM=runnerpool-vm
+#VM_MAX=2
+#VM_VCPU=3
+#VM_MEM=5120
+#VM_SCRATCH=20
+#VM_TRIM_MB=0      # guest drops clean page cache above this many MiB (0 = off)

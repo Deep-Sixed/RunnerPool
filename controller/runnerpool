@@ -35,6 +35,8 @@ CONF=/etc/runnerpool/runnerpool.conf
 : "${REPO:?set REPO=owner/name in $CONF}"; : "${LABEL:=runnerpool-exp}"; : "${MAX:=4}"
 # MicroVM workers (Phase 1E): their own label, so container benchmarks never hand jobs to VMs.
 : "${LABEL_VM:=runnerpool-vm}"; : "${VM_MAX:=2}"; : "${VM_VCPU:=3}"; : "${VM_MEM:=5120}"; : "${VM_SCRATCH:=20}"
+# VM_TRIM_MB: guest drops clean page cache above this many MiB (0 = off); see runnerpool-fc-runner.
+: "${VM_TRIM_MB:=0}"
 U=rp-worker; UID_=2002
 IMAGE=${IMAGE:-localhost/gh-runner-omnilink:2.339.0}
 TOKEN_FILE=/etc/runnerpool/github.token
@@ -96,9 +98,9 @@ spawn_vm_one() { # a single-use microVM worker (Phase 1E); label defaults to LAB
   # KillMode=mixed: `systemctl stop` signals only the launcher, whose own teardown then
   # stops the VM and removes the secret, jail and namespace without its helpers being killed.
   systemd-run --quiet --unit="$name" --slice=runnerpool.slice -p TimeoutStopSec=30 -p KillMode=mixed \
-    --setenv=RP_JIT_FILE="/run/runnerpool/$name.jit" \
+    --setenv=RP_JIT_FILE="/run/runnerpool/$name.jit" --setenv=RP_VM_TRIM_MB="$VM_TRIM_MB" \
     /usr/local/sbin/runnerpool-fc-runner jit "$VM_VCPU" "$VM_MEM" "$VM_SCRATCH"
-  ev "spawned-vm $name label=$label vcpu=$VM_VCPU mem=${VM_MEM}MiB scratch=${VM_SCRATCH}GiB"
+  ev "spawned-vm $name label=$label vcpu=$VM_VCPU mem=${VM_MEM}MiB scratch=${VM_SCRATCH}GiB trim_mb=$VM_TRIM_MB"
   systemd-run --quiet --unit="rp-await-$name" --collect /usr/local/sbin/runnerpool _await "$name" "$t0"
   echo "started $name"
 }
