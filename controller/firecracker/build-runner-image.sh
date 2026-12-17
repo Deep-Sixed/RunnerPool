@@ -7,7 +7,9 @@
 # disk (vdc) and chroots into it; /sbin/rp-stage2 mounts the rest, reads the one-time secret
 # drive (vdb), drops to the image's runner user (uid 2001) and runs Runner.Listener with the
 # JIT config in its environment (never on a command line). Secret "TEST": no registration;
-# toolchain and network checks instead.
+# toolchain and network checks instead. Secret "BENCH": no registration; runs rp-bench
+# (controller/bench/rp-bench, installed at /usr/local/lib/runnerpool/rp-bench) as the runner
+# user, then reports guest memory before and after dropping the page cache.
 set -eu
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 [ "${RP_NICE:-}" = 1 ] || exec env RP_NICE=1 nice -n 19 ionice -c3 "$0" "$@"
@@ -25,6 +27,7 @@ echo "exported and unpacked $(du -sh "$R" | cut -f1) in $(( $(date +%s) - t0 )) 
 mkdir -p "$R/mnt/s" "$R/mnt/root" "$R/runner"
 echo "nameserver 1.1.1.1" > "$R/etc/resolv.conf.rp"; rm -f "$R/etc/resolv.conf"; mv "$R/etc/resolv.conf.rp" "$R/etc/resolv.conf"
 echo rp-microvm > "$R/etc/hostname"
+install -m 755 /usr/local/lib/runnerpool/rp-bench "$R/usr/local/bin/rp-bench"
 cat > "$R/sbin/rp-runner-init" <<'EOF'
 #!/bin/sh
 # Stage 1: writable overlay root on the per-VM scratch disk, then chroot into it.
@@ -59,6 +62,15 @@ if [ "$J" = TEST ]; then
   echo "RP-RUNNER runner: $(cd /runner && asrunner ./bin/Runner.Listener --version 2>&1)"
   echo "RP-RUNNER https github.com: $(asrunner curl -s -o /dev/null -w '%{http_code}' -m 10 https://api.github.com 2>&1)"
   echo "RP-RUNNER disk write as runner: $(asrunner sh -c 'dd if=/dev/zero of=/home/runner/probe bs=1M count=200 conv=fsync 2>&1 | tail -1')"
+elif [ "$J" = BENCH ]; then
+  unset J
+  echo "RP-RUNNER uid as runner: $(asrunner id -u)"
+  asrunner /usr/local/bin/rp-bench /home/runner/rp-bench
+  mf() { awk '/MemFree/{f=$2} /^Cached/{c=$2} END{printf "free_mb=%d cached_mb=%d", f/1024, c/1024}' /proc/meminfo; }
+  sleep 5; echo "RP-MEMCHECK before-drop $(mf)"
+  sync; echo 3 > /proc/sys/vm/drop_caches
+  sleep 10; echo "RP-MEMCHECK after-drop $(mf)"
+  sleep 3   # let the launcher record the host side before power-off
 else
   echo "RP-RUNNER starting listener"
   cd /runner && setpriv --reuid=2001 --regid=2001 --init-groups --no-new-privs env -i $ENVS ACTIONS_RUNNER_INPUT_JITCONFIG="$J" ./bin/Runner.Listener run

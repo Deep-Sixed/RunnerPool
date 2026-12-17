@@ -15,6 +15,10 @@
 #   runnerpool selftest         one unregistered container: isolation checks (no token)
 #   runnerpool sample TAG | sample-stop TAG
 #                               5 s host metrics to /var/log/runnerpool/metrics-TAG.csv
+#   runnerpool microbench ROUNDS TAG
+#                               rp-bench on the WSL host, in a container worker and in a microVM
+#                               worker, alternating, ROUNDS times; results in
+#                               /var/log/runnerpool/microbench-TAG.log (run on an idle P70)
 #   runnerpool report TAG RUN_ID
 #                               job queue/duration (Actions API), metric peaks, worker
 #                               lifecycle (provisioning, exits, cleanup) and a residue check
@@ -182,25 +186,29 @@ case "${1:-}" in
     tag=${2:?tag}; systemctl stop "rp-sample-$tag.service" 2>/dev/null || true; ev "sample stop $tag" ;;
   _sampler)
     tag=$2; out=/var/log/runnerpool/metrics-$tag.csv
-    echo "ts,cpu_busy_pct,load1,mem_used_mb,mem_avail_mb,swap_used_mb,disk_read_kbs,disk_write_kbs,pool_cpu_pct,pool_mem_mb,prod_mem_mb,workers" > "$out"
+    echo "ts,cpu_busy_pct,load1,mem_used_mb,mem_avail_mb,swap_used_mb,disk_read_kbs,disk_write_kbs,pool_cpu_pct,pool_mem_mb,prod_mem_mb,workers,vm_cpu_pct,vm_mem_mb,vms" > "$out"
     # Rootless containers live under each user's manager, not under the launching units.
     cg=/sys/fs/cgroup; pool=$cg/user.slice/user-2002.slice/user@2002.service; prod=$cg/user.slice/user-2001.slice/user@2001.service
     cpu() { awk '/^cpu /{print $2+$3+$4+$7+$8+$9, $5+$6}' /proc/stat; }
     dsk() { awk '$3 ~ /^sd[a-z]+$/ {r+=$6; w+=$10} END {print r+0, w+0}' /proc/diskstats; }
-    pcpu() { awk '/^usage_usec/{print $2}' $pool/cpu.stat 2>/dev/null || echo 0; }
-    read -r b0 i0 < <(cpu); read -r r0 w0 < <(dsk); p0=$(pcpu); t0=$(date +%s.%N)
+    # MicroVM workers (Phase 1E) run in the runnerpool-vm cgroup, outside both user managers.
+    vmcg=$cg/runnerpool-vm
+    pcpu() { awk '/^usage_usec/{print $2}' "$1/cpu.stat" 2>/dev/null || echo 0; }
+    read -r b0 i0 < <(cpu); read -r r0 w0 < <(dsk); p0=$(pcpu $pool); v0=$(pcpu $vmcg); t0=$(date +%s.%N)
     while sleep 5; do
-      read -r b1 i1 < <(cpu); read -r r1 w1 < <(dsk); p1=$(pcpu); t1=$(date +%s.%N)
+      read -r b1 i1 < <(cpu); read -r r1 w1 < <(dsk); p1=$(pcpu $pool); v1=$(pcpu $vmcg); t1=$(date +%s.%N)
       dt=$(echo "$t1 - $t0" | bc -l)
-      awk -v b0=$b0 -v i0=$i0 -v b1=$b1 -v i1=$i1 -v r0=$r0 -v w0=$w0 -v r1=$r1 -v w1=$w1 -v p0=$p0 -v p1=$p1 -v dt=$dt \
+      awk -v b0=$b0 -v i0=$i0 -v b1=$b1 -v i1=$i1 -v r0=$r0 -v w0=$w0 -v r1=$r1 -v w1=$w1 -v p0=$p0 -v p1=$p1 -v v0=$v0 -v v1=$v1 -v dt=$dt \
           -v ts="$(date -u +%FT%TZ)" -v ld="$(cut -d' ' -f1 /proc/loadavg)" \
           -v pm="$(cat $pool/memory.current 2>/dev/null || echo 0)" -v gm="$(cat $prod/memory.current 2>/dev/null || echo 0)" \
-          -v wk="$(units | wc -l)" '
+          -v wk="$(units | wc -l)" -v vm="$(cat $vmcg/memory.current 2>/dev/null || echo 0)" \
+          -v nv="$(systemctl list-units --plain --no-legend 'rp-v-*.service' | awk '$3=="active"' | wc -l)" '
         /^MemTotal/{mt=$2} /^MemAvailable/{ma=$2} /^SwapTotal/{st=$2} /^SwapFree/{sf=$2}
         END { db=b1-b0; di=i1-i0; busy=(db+di)>0 ? 100*db/(db+di) : 0
-              printf "%s,%.1f,%s,%d,%d,%d,%.0f,%.0f,%.1f,%d,%d,%d\n", ts, busy, ld, (mt-ma)/1024, ma/1024, (st-sf)/1024,
-                (r1-r0)/2/dt, (w1-w0)/2/dt, (p1-p0)/10000/dt, pm/1048576, gm/1048576, wk }' /proc/meminfo >> "$out"
-      b0=$b1; i0=$i1; r0=$r1; w0=$w1; p0=$p1; t0=$t1
+              printf "%s,%.1f,%s,%d,%d,%d,%.0f,%.0f,%.1f,%d,%d,%d,%.1f,%d,%d\n", ts, busy, ld, (mt-ma)/1024, ma/1024, (st-sf)/1024,
+                (r1-r0)/2/dt, (w1-w0)/2/dt, (p1-p0)/10000/dt, pm/1048576, gm/1048576, wk,
+                (v1>=v0 ? v1-v0 : 0)/10000/dt, vm/1048576, nv }' /proc/meminfo >> "$out"
+      b0=$b1; i0=$i1; r0=$r1; w0=$w1; p0=$p1; v0=$v1; t0=$t1
     done ;;
   report) # report TAG RUN_ID — metrics peaks, job timings, lifecycle events, residue
     tag=${2:?tag}; run=${3:?run id}; m=/var/log/runnerpool/metrics-$tag.csv
@@ -213,14 +221,15 @@ case "${1:-}" in
         "| \(.name) | \(if (.runner_name // "") == "" then "-" else .runner_name end) | \(if .status == "queued" then "- (still queued)" elif .started_at then ((.started_at|fromdateiso8601) - (.created_at|fromdateiso8601)) else "-" end) | \(if .completed_at and .started_at then ((.completed_at|fromdateiso8601) - (.started_at|fromdateiso8601)) else "-" end) | \(.conclusion // .status) |"'
       gh GET "/actions/runs/$run/jobs?per_page=100" | jq -r '[.jobs[]] | "wall time (first job created -> last job completed): \(((map(.completed_at // empty | fromdateiso8601) | max) // 0) - (map(.created_at|fromdateiso8601) | min)) s"'
       echo; echo "## Host (WSL VM, 5 s samples)"; echo
-      [ -s "$m" ] && awk -F, 'NR>1 { n++; for (i=2;i<=12;i++) { s[i]+=$i; if ($i>p[i]) p[i]=$i } }
-        END { split("cpu_busy_pct,load1,mem_used_mb,mem_avail_mb,swap_used_mb,disk_read_kbs,disk_write_kbs,pool_cpu_pct,pool_mem_mb,prod_mem_mb,workers", h, ",")
-              print "| metric | mean | peak |"; print "|---|---|---|"
-              for (i=2;i<=12;i++) printf "| %s | %.1f | %.1f |\n", h[i-1], s[i]/n, p[i]; print ""; print "samples: " n }' "$m" || echo "no samples"
+      # Header-driven, so older 12-column files (before the vm_* columns) still report.
+      [ -s "$m" ] && awk -F, 'NR==1 { nc=NF; for (i=2;i<=NF;i++) h[i]=$i; next }
+        { n++; for (i=2;i<=nc;i++) { s[i]+=$i; if ($i>p[i]) p[i]=$i } }
+        END { print "| metric | mean | peak |"; print "|---|---|---|"
+              for (i=2;i<=nc;i++) printf "| %s | %.1f | %.1f |\n", h[i], s[i]/n, p[i]; print ""; print "samples: " n }' "$m" || echo "no samples"
       echo; echo "## Worker lifecycle (events.log)"; echo
       first=$(awk -F, 'NR==2{print $1}' "$m" 2>/dev/null); last=$(tail -1 "$m" 2>/dev/null | cut -d, -f1)
       awk -v a="${first:-0}" -v b="${last:-9}" '$1>=a && $1<=b' "$LOG" > /tmp/rp-ev.$$
-      echo "workers spawned: $(grep -c ' spawned ' /tmp/rp-ev.$$)"
+      echo "workers spawned: $(grep -c ' spawned ' /tmp/rp-ev.$$) container, $(grep -c ' spawned-vm ' /tmp/rp-ev.$$) microVM"
       grep ' online ' /tmp/rp-ev.$$ | sed 's/.*provision_s=//' | awk '{n++; s+=$1; if($1>m)m=$1} END{if(n) printf "provisioning: n=%d mean=%.1fs max=%.1fs\n", n, s/n, m}' || true
       grep ' exited ' /tmp/rp-ev.$$ | awk '{for(i=1;i<=NF;i++){split($i,kv,"="); v[kv[1]]=kv[2]} n++; r[v["result"]]++; c+=v["cleanup_s"]; if(v["container"]!="no"||v["envfile"]!="no") bad++}
         END{if(n){printf "exits: n=%d", n; for(k in r) printf " %s=%d", k, r[k]; printf "; cleanup mean=%.2fs; leftovers=%d\n", c/n, bad+0}}' || true
@@ -228,7 +237,9 @@ case "${1:-}" in
       echo; echo "## Residue check (after the run)"; echo
       echo "worker containers: $(asu podman ps -a --format '{{.Names}}' 2>/dev/null | grep -c '^rp-w-' || true)"
       echo "registration files: $(ls /run/runnerpool 2>/dev/null | wc -l)"
-      echo "GitHub rp-w-* registrations: $(runners_json | jq '[.runners[] | select(.name|startswith("rp-w-"))] | length')"
+      echo "microVM units: $(systemctl list-units --all --plain --no-legend 'rp-v-*.service' | wc -l)"
+      echo "microVM jails / cgroups: $(ls /srv/runnerpool-jail/firecracker 2>/dev/null | wc -l) / $(find /sys/fs/cgroup/runnerpool-vm -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l)"
+      echo "GitHub rp-w-* / rp-v-* registrations: $(runners_json | jq -r '[.runners[] | select(.name|startswith("rp-w-"))] | length') / $(runners_json | jq -r '[.runners[] | select(.name|startswith("rp-v-"))] | length')"
     } | tee "/var/log/runnerpool/report-$tag.md" ;;
   status)
     echo "local workers:"; systemctl list-units --plain --no-legend 'rp-w-*.service' || true
@@ -259,5 +270,32 @@ case "${1:-}" in
         t "LAN 192.168.1.1 (should be blocked)" http://192.168.1.1
         t "Tailscale 100.100.100.100 (should be blocked)" http://100.100.100.100
         t "host gateway 10.0.2.2 (should be blocked)" http://10.0.2.2' 2>&1 | grep -v level=warning ;;
-  *) sed -n '2,28p' "$0"; exit 1 ;;
+  microbench) # microbench ROUNDS TAG — a transient unit, since a full set takes several minutes
+    rounds=${2:-3}; tag=${3:?tag}; case "$tag$rounds" in *[!A-Za-z0-9._=-]*) echo "bad tag" >&2; exit 1;; esac
+    systemd-run --quiet --unit="rp-microbench-$tag" --collect -p KillMode=mixed /usr/local/sbin/runnerpool _microbench "$rounds" "$tag"
+    echo "results: /var/log/runnerpool/microbench-$tag.log" ;;
+  _microbench)
+    rounds=$2; tag=$3; out=/var/log/runnerpool/microbench-$tag.log; B=/usr/local/lib/runnerpool/rp-bench
+    # The production runner is noted per backend run: busy means its job was competing.
+    prod() { pgrep -u 2001 -f Runner.Worker >/dev/null && echo busy || echo idle; }
+    ev "microbench start $tag rounds=$rounds"
+    for r in $(seq "$rounds"); do
+      for k in host container vm; do
+        echo "== round $r $k prod=$(prod) $(date -u +%FT%TZ)" >> "$out"
+        case $k in
+          host) runuser -u $U -- sh $B /home/$U/rp-bench-host >> "$out" 2>&1 || echo "RP-BENCH-FAILED" >> "$out" ;;
+          # Same limits and options as a container worker; the workspace is the container's own layer.
+          container) systemd-run --quiet --wait --pipe --slice=runnerpool.slice --uid=$U --gid=$U -p Delegate=yes \
+              --setenv=XDG_RUNTIME_DIR=/run/user/$UID_ --setenv=HOME=/home/$U --working-directory=/home/$U \
+              podman run --rm --name rp-microbench "${OPTS[@]}" -v $B:/usr/local/bin/rp-bench:ro "$IMAGE" \
+              /bin/sh /usr/local/bin/rp-bench /runner/_work/rp-bench 2>&1 | grep -v level=warning >> "$out" || echo "RP-BENCH-FAILED" >> "$out" ;;
+          # Same size as a microVM worker.
+          vm) /usr/local/sbin/runnerpool-fc-runner bench "$VM_VCPU" "$VM_MEM" "$VM_SCRATCH" 2>&1 |
+              grep -E 'RP-BENCH|memcheck|start mode|vm exited|cleanup' | sed -E 's/^[^ ]+ rpvm-run-[0-9]+-[0-9]+ //' >> "$out" || true ;;
+        esac
+        echo "== end prod=$(prod) $(date -u +%FT%TZ)" >> "$out"
+      done
+    done
+    ev "microbench end $tag" ;;
+  *) sed -n '2,32p' "$0"; exit 1 ;;
 esac
