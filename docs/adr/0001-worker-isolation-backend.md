@@ -43,7 +43,7 @@ per-VM scratch disk as the upper layer of an overlay, and the image stays read-o
 |---|---|---|
 | Real OmniLink jobs run | 14 on 14 single-use runners (w1–w4, ct1-single), all succeeded | **1** (vm1-single), succeeded, all steps |
 | Same job, back to back (`test (3.12)`, [comparison](../benchmarks/vm-vs-container-single.md)) | **2,091 s**; `pytest` 1,934 s | **2,541 s (+22 %)**; `pytest` 2,361 s |
-| Host memory while running that job (WSL, mean) | 4.4 GB | 7.5 GB (+3.1 GB: guest memory is not returned) |
+| Worker memory on that job, mean / peak | 2.5 / 3.2 GB (pool cgroup) | 4.3 / 5.2 GB with the balloon (VM cgroup; the guest fills its 5 GiB with page cache) |
 | Provision (registration request → online on GitHub) | 4.9–9.8 s (7.1 s in ct1-single) | 17.2–18.2 s (includes formatting the scratch disk) |
 | Graceful stop / cleanup | 2.0 s, exit 0 / 0.11 s | 3.7 s (cgroup.kill; no state to keep) / clean |
 | Leftovers after runs | 0 | 0 (after three teardown bugs were fixed) |
@@ -123,10 +123,11 @@ open, is limited to that one registration.
 - ~~One real OmniLink job in a microVM against the same job in a container.~~ Done
   2026-12-17. Both succeeded; the microVM took 22 % longer and about 3 GB more host
   memory. See [vm-vs-container-single](../benchmarks/vm-vs-container-single.md).
-- **MicroVM memory:** a balloon with free page reporting is now on by default. In a
-  synthetic test it gave 1.3–3.3 GB back to the host
-  ([Phase 1E step 8](../phase-1e-firecracker.md)). Still to do: a real job with it, and
-  possibly the optional page-cache trim, then re-check how many VMs fit the 12 GiB pool.
+- **MicroVM memory:** the balloon with free page reporting is on by default. It returns
+  1.3–3.3 GB in synthetic tests, but nothing during a real job: the VM filled its 5 GiB
+  with page cache and stayed there (vm2-balloon). Next: a real job with the cache trim,
+  or a 4 GiB VM, aiming at the container's 3.2 GB peak. Then re-check how many VMs fit
+  the 12 GiB pool.
 - ~~Runner credential inside the worker.~~ Settled 2026-12-17: it cannot be hidden from
   the job (see "The runner credential inside a worker" below), so the controls are
   single use, one label and deletion with the worker.

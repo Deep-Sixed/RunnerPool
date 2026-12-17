@@ -69,8 +69,25 @@ where the VM stayed at about 4.4 GB with the balloon off.
 
 ## Follow-ups
 
-- **Async block engine.** `RP_VM_IO=Async` makes the scratch disk use io_uring. Measure it
-  against Sync on the fsync and small-file tests.
+- ~~Async block engine.~~ Measured 2026-12-17, 09:13–09:20 UTC, with the production
+  runner idle. Three microVM runs each, alternating Sync and Async, at 3 vCPU and 5 GiB
+  with the balloon on. Seconds, median (range):
+
+  | Test | Sync (default) | Async (io_uring) |
+  |---|---|---|
+  | Write 1 GiB with fsync | 7.76 (5.95–7.92) | 6.21 (5.91–7.74) |
+  | 20,000 small files | 2.64 (2.54–2.87) | 2.73 (2.64–2.73) |
+  | Read 1 GiB back (cached) | 0.18 (0.17–0.19) | 0.16 (0.16–0.16) |
+  | CPU, 3 threads (control) | 7.09 (7.07–7.40) | 7.12 (6.91–7.34) |
+
+  **No meaningful gain.** The median fsync write is 20 % lower, but the ranges overlap,
+  and small-file work is unchanged. So the cost is not in how Firecracker queues
+  requests. It is in the path beneath: virtio-blk, then a sparse ext4 image file on the
+  WSL ext4 filesystem, then the Windows VHDX, where each flush has to go all the way
+  down. Sync stays the default. Options that would attack the path rather than the
+  engine: a scratch image on a pre-allocated (non-sparse) file, or guest writes that skip
+  fsync for throwaway data (for example `eatmydata` for the test suite's temporary
+  databases). Both still have to be measured.
 - **Fewer page faults.** Huge pages for guest memory (Firecracker's `huge_pages`), if WSL
   allows them, would cut the first-touch cost.
 - **One idle round.** Repeat once production CI is quiet, for absolute numbers.

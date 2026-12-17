@@ -288,8 +288,12 @@ busy, which affects the timings but not the memory:
   workload, and about 3.3 GB once the cache was dropped.
 - **Timing varies.** Reporting is asynchronous, in 2 MB or larger blocks, which explains
   the spread between runs.
-- **Next:** a real job with the balloon on, and one with trim on, compared against the
-  2,541 s and 7.5 GB of [vm1-single](benchmarks/vm-vs-container-single.md).
+- **In a real job it does not help** (vm2-balloon, 2026-12-17, see
+  [vm-vs-container-single](benchmarks/vm-vs-container-single.md#follow-up-vm2-balloon-the-same-job-with-the-balloon-on-2026-12-17)).
+  The VM reached its full 5.2 GB within 5 minutes and stayed at 4.8–5.1 GB, because the
+  guest keeps free memory as page cache. The run time was 2,465 s, against 2,541 s
+  without the balloon, so it costs nothing either. It stays on: it helps between bursts
+  and costs nothing. The memory levers for real jobs are the cache trim and VM size.
 
 **Metrics.** The sampler now records `vm_cpu_pct`, `vm_mem_mb` and `vms` from the
 `runnerpool-vm` cgroup. The report counts microVM spawns and checks microVM units, jails,
@@ -298,10 +302,12 @@ cgroups and `rp-v-*` registrations for leftovers.
 ## Not done yet
 
 1. ~~A fair CPU and disk comparison.~~ Done: see
-   [microbench-mb2](benchmarks/microbench-mb2.md). Next: measure `RP_VM_IO=Async`
-   (io_uring for the scratch disk) against the default Sync engine.
-2. **A real job with the balloon on**, and one with the cache trim on, to measure memory
-   and run time.
+   [microbench-mb2](benchmarks/microbench-mb2.md). `RP_VM_IO=Async` (io_uring) was then
+   measured against the default Sync engine: no meaningful gain, so Sync stays the
+   default (details in the same document).
+2. ~~A real job with the balloon on.~~ Done: no memory saving during the job (above).
+   Next: **a real job with the cache trim on** (for example `RP_VM_TRIM_MB=1536`), or with
+   a 4 GiB VM, to bring memory close to the container's 3.2 GB peak at the same run time.
 3. ~~Sample the `runnerpool-vm` cgroup in the metrics sampler.~~ Done (step 8).
 4. ~~Drop the JIT config from the listener's environment.~~ Not possible: see
    [ADR 0001](adr/0001-worker-isolation-backend.md), "The runner credential inside a

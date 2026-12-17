@@ -97,8 +97,9 @@ follow-up.
 
 - **Both backends run a real OmniLink CI job end to end**, with single-use JIT runners,
   graceful exit and no leftovers.
-- **Containers are faster and lighter**: 22 % shorter job, provisioning in 7 s instead of
-  18 s, and about 3 GB less host memory.
+- **Containers are faster and lighter**: 18–22 % shorter job, provisioning in 7 s instead
+  of 13–18 s, and a 3.2 GB peak against the microVM's full 5.2 GB (see the follow-up
+  below).
 - **MicroVMs give the stronger boundary.** The job runs on its own guest kernel, behind
   Firecracker's jailer and seccomp, rather than on the shared WSL kernel.
 - **Credential handling is the same.** Both backends keep the runner credential off the
@@ -113,3 +114,40 @@ follow-up.
 - For **untrusted public pull requests**, only the microVM is a candidate. It is not yet
   validated for that use: see the open items in
   [ADR 0001](../adr/0001-worker-isolation-backend.md).
+
+## Follow-up: vm2-balloon, the same job with the balloon on (2026-12-17)
+
+OmniLink run 50009929900, the same `test (3.12, slot 1)` job, on microVM
+`rp-v-032546-16916` (3 vCPU, 5,120 MiB). The balloon with free page reporting was on, and
+the cache trim was off. The job ran from 08:26:00 to 09:07:05 UTC. **The production
+runner was idle for the whole job**, unlike in the two runs above. Its last job ended at
+08:19:36.
+
+All three columns are single runs:
+
+| | vm1-single (no balloon) | **vm2-balloon** | ct1-single (container) |
+|---|---|---|---|
+| Result | success | **success** | success |
+| Provisioning | 18.2 s | **13.3 s** | 7.1 s |
+| Job run time | 2,541 s | **2,465 s** | 2,091 s |
+| `pytest` | 2,361 s | **2,312 s** | 1,934 s |
+| `setup-python` / `pip install` | 34 / 75 s | **22 / 69 s** | 23 / 71 s |
+| Worker memory, mean / peak | not sampled | **4,255 / 5,243 MB** (VM cgroup) | 2,505 / 3,211 MB (pool cgroup) |
+| Production runner | busy | **idle** | busy |
+| Leftovers | 0 | **0** | 0 |
+
+- **Run time.** 3 % faster than vm1-single, with the production runner idle instead of
+  busy, so the balloon neither helped nor hurt measurably. It is still 18 % slower than
+  the container, which ran with production busy.
+- **The balloon does not lower memory during a real job.** The VM reached its full size,
+  about 5.2 GB, within the first 5 minutes and stayed at 4.8–5.1 GB until the end
+  (5-minute means 5,082, 4,932, 4,795 and 4,748 MB). The guest kernel keeps free memory
+  as page cache, and free page reporting returns only pages the guest considers free. The
+  container worker never went above 3.2 GB, which is roughly the job's real working set.
+- **So the levers are the cache trim (`RP_VM_TRIM_MB`) and VM size.** A trim of 1–2 GB, or
+  a 4 GiB VM, should bring the microVM close to the container's 3.2 GB peak. Both need a
+  real job to confirm that the run time does not suffer.
+- Host-wide `mem_used_mb` is not comparable between runs: its mean was 8,585 MB here
+  against 7,532 MB in vm1-single. It also counts swap, the idle Podman pool, the
+  production runner and other WSL activity, which differed between the runs. The new
+  `vm_mem_mb` column measures the VM itself.
