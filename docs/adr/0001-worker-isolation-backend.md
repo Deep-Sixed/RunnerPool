@@ -1,0 +1,99 @@
+# ADR 0001: Worker isolation backend on P70
+
+**Status:** Proposed, 2026-12-17. One measurement is still open (one real job in a
+microVM against a container; see *Open*). The owner decides.
+
+## Context
+
+RunnerPool runs disposable CI workers on P70, a 4-core / 8-thread laptop whose WSL 2 VM is
+capped at 18 GB and 8 CPUs. The first workload is OmniLink's gateway test suite: about
+35 minutes per job, needing bubblewrap, user namespaces, Chromium and Node 22. Later
+workloads include QuorumGit's coding agents.
+
+**The requirements** (owner):
+
+- workers are single-use;
+- they are isolated from P70's own services, the LAN and Tailscale;
+- they cannot be reached by production CI;
+- they leave nothing behind;
+- untrusted public pull requests stay on GitHub-hosted runners until a disposable
+  isolation boundary has been validated.
+
+**The options** are two worker backends, both built from the same runner image
+(`gh-runner-omnilink:2.339.0`).
+
+### A. Rootless Podman containers (`rp-worker`, uid 2002)
+
+The container gets no capabilities, no-new-privileges, the production seccomp profile and
+`--init`. Its network goes through slirp4netns with the host's egress rules (public hosts
+only). Each container is limited to 3 CPUs and 5 GiB; all containers together are capped
+at 6 CPUs and 12 GiB on `user@2002`.
+
+### B. Firecracker microVMs (`rp-vm`, uid 2003)
+
+The VM runs under the jailer: chroot, its own PID and mount namespaces, seccomp in filter
+mode, no effective capabilities, and its own cgroup. Its network uses a per-VM user and
+network namespace with NAT inside it only, and slirp4netns as uid 2003 under the same host
+egress rules. The registration arrives on a one-time read-only drive. Each VM gets a
+per-VM scratch disk as the upper layer of an overlay, and the image stays read-only.
+
+## Evidence (all on P70, 2026-12-16/17)
+
+| | A. Container | B. MicroVM |
+|---|---|---|
+| Real OmniLink jobs run | 13 on 13 single-use runners (w1–w4), all succeeded | **not yet** |
+| Provision (registration request → online on GitHub) | 4.9–9.8 s | 17.2 s (1 vCPU; includes formatting the scratch disk) |
+| Graceful stop / cleanup | 2.0 s, exit 0 / 0.11 s | 3.7 s (cgroup.kill; no state to keep) / clean |
+| Leftovers after runs | 0 | 0 (after three teardown bugs were fixed) |
+| Kernel shared with the host | **yes** (the WSL kernel) | **no** (guest kernel 6.1; host-side KVM via nested virtualization) |
+| Egress policy | public only; verified | public only; verified, including two VMs at once |
+| Credential exposure | env file (0600, deleted at start) and process environment | one-time read-only drive, shredded after use; never on a command line |
+| CI toolchain (bubblewrap, Python, runner, HTTPS) | verified on real jobs | verified in test mode (bubblewrap needed `pivot_root`) |
+| Per-worker overhead | negligible | about 1.5 s boot/shutdown; 1.7 GB image (shared, read-only) |
+| Operational complexity | low | higher: jailer, per-VM namespaces, image builds, teardown edge cases |
+
+**Concurrency on P70 (containers):**
+
+| Workers | Wall time | Speed-up | Notes |
+|---|---|---|---|
+| 1 | 6,470 s | 1.00× | |
+| 2 | 4,675 s | 1.38× | |
+| 3 | 2,706 s | 2.39× | 90 % of samples ≥ 90 °C, no throttling |
+| 4 | see [w4-saturation](../benchmarks/w4-saturation.md) | | |
+
+Jobs run 16–29 % slower when sharing the machine.
+
+## Decision (proposed)
+
+1. **Trusted workloads** (the owner's own repositories' branches, including OmniLink CI):
+   use **rootless container workers (A)** as the default. They are proven on 13 real
+   jobs, start fastest, and are simplest to operate. Default concurrency comes from the
+   saturation result.
+2. **Untrusted or higher-risk workloads** (public pull requests, if ever allowed;
+   coding agents running generated code): use **microVM workers (B)**, which have a
+   separate kernel and run under the jailer. Only once B has passed one real job and the
+   comparison below. Until then, untrusted public pull requests stay on GitHub-hosted
+   runners, as the owner required.
+3. **Keep the interface backend-neutral:** one label per bank (`runnerpool-exp`,
+   `runnerpool-vm`), `autoscale … container|vm`, and the same events, report and residue
+   checks for both. More backends can be added later.
+
+## Consequences
+
+- **Production CI:** OmniLink CI could move to container banks once the owner approves;
+  the production runner would then become a RunnerPool bank. That would also solve the
+  drain problem from Phase 1A: an ephemeral runner finishes its job and is simply not
+  replaced.
+- **MicroVM cost:** heavier to run on this laptop because of nested KVM, a 1.7 GB image
+  and slower provisioning. That is acceptable where isolation matters more than seconds.
+- **Heat:** with 3 or more workers P70 runs at 90–93 °C. Limits on concurrency and the
+  battery/thermal policy remain owner decisions.
+
+## Open (before this ADR can be Accepted)
+
+- **One real OmniLink job in a microVM** against the same job in a container (needs the
+  `runner_label` input from OmniLink#82 and the owner's go-ahead). Compare run time, CPU,
+  memory, disk I/O and the lifecycle.
+- **A fair CPU and disk micro-benchmark** with the same binary in the host, a container
+  and a microVM, on an idle P70.
+- **The w4 saturation result,** to set the default concurrency.
