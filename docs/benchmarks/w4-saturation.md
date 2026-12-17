@@ -81,19 +81,39 @@ whole run.
 - **Heat sits on the same plateau:** 90–93 °C for 96 % of the run, never above 92.9 °C,
   and Windows still never throttled. Cooling holds, with no margin left.
 
+## Effect on the production runner on the same host
+
+The production runner (`p70-omnilink`) shares P70. Its job durations from the Actions API,
+2026-12-16/17 (the runner on the other machine is shown for comparison):
+
+| Window | `p70-omnilink` job durations | Other machine's runner |
+|---|---|---|
+| No RunnerPool benchmark running | 28–36 min | 28–38 min |
+| During w2/w3 (2–3 test workers) | 35–40 min | 28–33 min |
+| **During w4 (4 test workers)** | **45 min: hit `ci.yml`'s `timeout-minutes: 45` and was cancelled** | 30 min (success) |
+
+The cancelled job was OmniLink#82's own `test (3.13)` (run 49954502000, 01:53–02:38). So
+**four test workers on P70 pushed a production job past its timeout**. Two or three test
+workers stretched production jobs by about 4–9 minutes, inside the limit.
+
 ## Recommended default concurrency for P70
 
-**Default 3 workers, maximum 4.**
+**While the production runner shares P70: default 2 test workers, maximum 3. Never 4.**
+**If P70's production runner becomes a RunnerPool bank (one shared limit): 3 workers in
+total by default, 4 only for backlogs.**
 
-- **3 by default:** it matches OmniLink's 3-job matrix, so a pull request's whole matrix
-  finishes in about the time of one slowed job (45 min instead of 108). Each job is only
-  about 25 % slower than alone, and P70 stays below its throttling point while the
-  production runner also works.
+- **3 in one shared pool:** it matches OmniLink's 3-job matrix, so a pull request's
+  whole matrix finishes in about the time of one slowed job (45 min instead of 108). Each
+  job is only about 25 % slower than alone, and P70 stays below its throttling point.
+- **Side by side with the separate production runner,** P70 already runs one more job
+  than RunnerPool counts. 2–3 test workers kept production jobs within their timeout;
+  4 did not. The safest default there is 2, with 3 allowed.
 - **Up to 4 when a backlog spans several runs:** for example several pull requests, or
   more repositories once RunnerPool serves them. It adds about 20 % throughput, but every
   job then takes about 40 % longer, which is worse for a single pull request's latency.
 - **2, or fewer, on battery or when hot:** the battery and thermal policy remains the
   owner's decision. The Windows sampler already reports AC or battery and temperature, so
   the controller could adjust automatically. That is not built yet.
-- **Production runner:** these numbers include it running on P70 at the same time. If it
-  moves into RunnerPool as a bank, it counts toward the same limit.
+- **Production runner:** these numbers include it running on P70 at the same time. The
+  clean fix is to move it into RunnerPool as a bank under one shared limit, which also
+  solves the drain problem from Phase 1A.

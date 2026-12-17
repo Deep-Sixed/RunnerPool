@@ -197,9 +197,15 @@ Across 13 jobs on 13 single-use runners:
 
 Provisioning took 4.9–9.8 s per runner.
 
-**Recommended default for P70: 3 workers, at most 4.** Three matches the 3-job matrix with
-the best latency per pull request. Four adds about 20 % throughput when a backlog spans
-several runs, but every job then runs about 40 % slower. Use fewer on battery or when hot.
+**Recommended concurrency for P70:**
+
+- **While the separate production runner shares P70: 2 test workers by default, at most
+  3, never 4.** During w4, a production job on P70 hit `ci.yml`'s 45-minute timeout and
+  was cancelled.
+- **Once production is a RunnerPool bank: 3 in total by default, 4 only for backlogs.**
+  Four adds about 20 % throughput, but every job runs about 40 % slower.
+- **Fewer on battery or when hot.**
+
 The reasoning is in [w4-saturation](benchmarks/w4-saturation.md).
 
 **Open:**

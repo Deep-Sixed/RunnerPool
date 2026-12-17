@@ -225,10 +225,17 @@ it.
    equally have interrupted `shred`. VM units now use `KillMode=mixed`, and the liveness
    check uses only shell builtins.
 
-**Improvement (code ready, not yet tested on P70):** the secret drive stayed in the jail
-until teardown. The launcher now watches the guest console and shreds the drive as soon as
-stage 2 has read it. The guest does not need the drive again; the listener keeps the
-config in its environment. It will be tested once the saturation benchmark has finished.
+**Secret drive shredded early (verified 2026-12-17 02:43 UTC).** The secret drive used to
+stay in the jail until teardown. The launcher now watches the guest console and shreds the
+drive as soon as stage 2 has read it. In the test run that was 8.8 s after start, while
+the VM was still running; the VM exited at 10.8 s, and teardown was clean. The guest does
+not need the drive again; the listener keeps the config in its environment.
+
+**MicroVMs in the autoscaler (verified).** `runnerpool autoscale MAX [IDLE] vm` watches the
+queue for `runnerpool-vm` jobs and starts microVM workers to match. When idle it stops only
+microVM workers, via the new `runnerpool stop-vms`. With nothing queued it started no VM
+and exited after its 30 s idle limit (02:43:45–02:44:23). The Windows bench wrapper takes
+`-Kind vm`.
 
 ## Not done yet
 

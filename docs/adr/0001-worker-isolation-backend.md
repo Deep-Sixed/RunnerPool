@@ -67,8 +67,9 @@ Jobs run 16–29 % slower when sharing the machine.
 
 1. **Trusted workloads** (the owner's own repositories' branches, including OmniLink CI):
    use **rootless container workers (A)** as the default. They are proven on 13 real
-   jobs, start fastest, and are simplest to operate. Default concurrency **3, maximum 4**,
-   following the saturation result.
+   jobs, start fastest, and are simplest to operate. Concurrency: **2 (at most 3) while the separate production
+   runner shares P70**, since 4 pushed a production job past its 45-minute timeout; **3 (at
+   most 4) once production is a RunnerPool bank**.
 2. **Untrusted or higher-risk workloads** (public pull requests, if ever allowed;
    coding agents running generated code): use **microVM workers (B)**, which have a
    separate kernel and run under the jailer. Only once B has passed one real job and the
