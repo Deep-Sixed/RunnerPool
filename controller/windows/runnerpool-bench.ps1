@@ -1,5 +1,5 @@
 # RunnerPool benchmark wrapper on the Windows host. Start and stop one benchmark:
-#   runnerpool-bench.ps1 -Action start -Tag w2-matrix -Workers 2
+#   runnerpool-bench.ps1 -Action start -Tag w2-matrix -Workers 2 [-Kind container|vm]
 #   (dispatch the benchmark workflow, wait for it to finish)
 #   runnerpool-bench.ps1 -Action stop  -Tag w2-matrix -RunId 1234567890
 # start: Windows sampler (one-off scheduled task), WSL sampler, and the autoscaler with
@@ -8,6 +8,7 @@
 param([Parameter(Mandatory)][ValidateSet('start', 'stop')][string]$Action,
       [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9._=-]+$')][string]$Tag,
       [ValidateRange(1, 4)][int]$Workers = 1, [string]$RunId,
+      [ValidateSet('container', 'vm')][string]$Kind = 'container',
       [string]$Distro = 'omnilink-ci', [string]$Dir = 'C:\Users\Public\runnerpool')
 $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force $Dir | Out-Null
@@ -22,8 +23,8 @@ if ($Action -eq 'start') {
   Register-ScheduledTask -TaskName $task -Action $a -Principal $p -Settings $s -Force | Out-Null
   Start-ScheduledTask -TaskName $task
   Invoke-RunnerPool sample $Tag
-  & wsl.exe -d $Distro -u root -e systemd-run --quiet --unit "rp-autoscale-$Tag" --collect /usr/local/sbin/runnerpool autoscale $Workers 300
-  "started: Windows sampler, WSL sampler, autoscale max=$Workers (tag $Tag)"
+  & wsl.exe -d $Distro -u root -e systemd-run --quiet --unit "rp-autoscale-$Tag" --collect /usr/local/sbin/runnerpool autoscale $Workers 300 $Kind
+  "started: Windows sampler, WSL sampler, autoscale kind=$Kind max=$Workers (tag $Tag)"
 } else {
   if (-not $RunId) { throw '-RunId is required for stop' }
   # The autoscaler may already have exited after its idle timeout; systemctl's "not loaded"
@@ -32,6 +33,8 @@ if ($Action -eq 'start') {
   New-Item -ItemType File -Force $stop | Out-Null
   & wsl.exe -d $Distro -u root -e sh -c "systemctl stop rp-autoscale-$Tag.service 2>/dev/null; true"
   Invoke-RunnerPool reap | Out-Null
+  # microVM workers normally exit with their job; stop any that are still running.
+  Invoke-RunnerPool stop-vms | Out-Null
   Invoke-RunnerPool sample-stop $Tag
   Start-Sleep 6
   Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue

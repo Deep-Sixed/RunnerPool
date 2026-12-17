@@ -2,14 +2,16 @@
 # runnerpool — Phase 1B controller for ephemeral just-in-time (JIT) GitHub Actions workers.
 #
 #   runnerpool spawn N          start N single-use workers now (capped by MAX)
-#   runnerpool autoscale MAX [IDLE_EXIT_S]
-#                               keep up to MAX workers while jobs for LABEL are queued;
+#   runnerpool autoscale MAX [IDLE_EXIT_S] [container|vm]
+#                               keep up to MAX workers while jobs for their label are queued
+#                               (container: LABEL, the default; vm: LABEL_VM, microVM workers);
 #                               single-use workers are replaced as they finish; exits
 #                               (and reaps) after IDLE_EXIT_S seconds with no work (default 300)
 #   runnerpool status           local workers and the repo's LABEL runners
 #   runnerpool reap             stop local container workers, delete idle rp-w-* registrations
 #   runnerpool spawn-vm N [LABEL]  start N single-use microVM workers (label LABEL_VM by default)
 #   runnerpool stop NAME        stop one worker (rp-w-* or rp-v-*) and delete its registration
+#   runnerpool stop-vms         stop every microVM worker and delete their registrations
 #   runnerpool selftest         one unregistered container: isolation checks (no token)
 #   runnerpool sample TAG | sample-stop TAG
 #                               5 s host metrics to /var/log/runnerpool/metrics-TAG.csv
@@ -97,12 +99,12 @@ spawn_vm_one() { # a single-use microVM worker (Phase 1E); label defaults to LAB
   echo "started $name"
 }
 
-queued_jobs() { # jobs waiting for LABEL across the repo's queued/in-progress runs
-  local n=0 id
+queued_jobs() { # queued_jobs [LABEL] — jobs waiting for LABEL across the repo's queued/in-progress runs
+  local n=0 id l=${1:-$LABEL}
   for s in queued in_progress; do
     for id in $(gh GET "/actions/runs?status=$s&per_page=50" | jq -r '.workflow_runs[].id'); do
       n=$((n + $(gh GET "/actions/runs/$id/jobs?filter=latest&per_page=100" |
-        jq --arg l "$LABEL" '[.jobs[] | select(.status=="queued" and any(.labels[]; .==$l))] | length')))
+        jq --arg l "$l" '[.jobs[] | select(.status=="queued" and any(.labels[]; .==$l))] | length')))
     done
   done
   echo $n
@@ -128,19 +130,36 @@ case "${1:-}" in
       runners_json | jq -r --arg n "$name" '.runners[] | select(.name==$n and (.busy|not)) | .id' |
         while read -r id; do gh DELETE "/actions/runners/$id" >/dev/null && echo "deleted runner $id" && ev "deregistered $id ($name)"; done
     fi ;;
-  autoscale)
-    want=${2:?max workers}; idle_exit=${3:-300}
-    [ "$want" -le "$MAX" ] || { echo "max is $MAX" >&2; exit 1; }
+  stop-vms) # stop every microVM worker (rp-v-*) and delete its registration
+    for u in $(systemctl list-units --plain --no-legend 'rp-v-*.service' | awk '{print $1}'); do "$0" stop "${u%.service}" || true; done ;;
+  autoscale) # autoscale MAX [IDLE_EXIT_S] [container|vm]
+    want=${2:?max workers}; idle_exit=${3:-300}; kind=${4:-container}
+    case "$kind" in
+      container) lbl=$LABEL;    pre=rp-w-; cap=$MAX
+                 act_n() { running; }
+                 add_one() { spawn_one >/dev/null; } ;;
+      vm)        lbl=$LABEL_VM; pre=rp-v-; cap=$VM_MAX
+                 act_n() { systemctl list-units --plain --no-legend 'rp-v-*.service' | awk '$3=="active"' | wc -l; }
+                 add_one() { spawn_vm_one "$LABEL_VM" >/dev/null; } ;;
+      *) echo "kind must be container or vm" >&2; exit 1 ;;
+    esac
+    [ "$want" -le "$cap" ] || { echo "max for $kind is $cap" >&2; exit 1; }
     systemctl start user@$UID_.service runnerpool-egress.service
-    ev "autoscale start max=$want idle_exit=$idle_exit"; last=$(date +%s)
+    ev "autoscale start kind=$kind label=$lbl max=$want idle_exit=$idle_exit"; last=$(date +%s)
     while :; do
-      q=$(queued_jobs); r=$(runners_json)
-      idle=$(jq '[.runners[] | select((.name|startswith("rp-w-")) and .status=="online" and (.busy|not))] | length' <<<"$r")
-      busy=$(jq '[.runners[] | select((.name|startswith("rp-w-")) and .busy)] | length' <<<"$r")
-      act=$(running); add=$(( q - idle )); room=$(( want - act )); [ $add -gt $room ] && add=$room
-      [ $add -gt 0 ] && { ev "autoscale queued=$q idle=$idle busy=$busy active=$act add=$add"; for _ in $(seq $add); do spawn_one >/dev/null || true; done; }
+      q=$(queued_jobs "$lbl"); r=$(runners_json)
+      idle=$(jq --arg p "$pre" '[.runners[] | select((.name|startswith($p)) and .status=="online" and (.busy|not))] | length' <<<"$r")
+      busy=$(jq --arg p "$pre" '[.runners[] | select((.name|startswith($p)) and .busy)] | length' <<<"$r")
+      act=$(act_n); add=$(( q - idle )); room=$(( want - act )); [ $add -gt $room ] && add=$room
+      [ $add -gt 0 ] && { ev "autoscale kind=$kind queued=$q idle=$idle busy=$busy active=$act add=$add"; for _ in $(seq $add); do add_one || true; done; }
       [ $((q + busy)) -gt 0 ] && last=$(date +%s)
-      if [ $(( $(date +%s) - last )) -ge "$idle_exit" ]; then ev "autoscale idle; reaping"; "$0" reap; ev "autoscale stop"; exit 0; fi
+      if [ $(( $(date +%s) - last )) -ge "$idle_exit" ]; then
+        ev "autoscale kind=$kind idle; stopping its workers"
+        if [ "$kind" = vm ]; then
+          "$0" stop-vms >/dev/null || true
+        else "$0" reap; fi
+        ev "autoscale kind=$kind stop"; exit 0
+      fi
       sleep 10
     done ;;
   _await)
@@ -240,5 +259,5 @@ case "${1:-}" in
         t "LAN 192.168.1.1 (should be blocked)" http://192.168.1.1
         t "Tailscale 100.100.100.100 (should be blocked)" http://100.100.100.100
         t "host gateway 10.0.2.2 (should be blocked)" http://10.0.2.2' 2>&1 | grep -v level=warning ;;
-  *) sed -n '2,26p' "$0"; exit 1 ;;
+  *) sed -n '2,28p' "$0"; exit 1 ;;
 esac
