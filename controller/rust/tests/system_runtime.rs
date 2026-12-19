@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use runnerpool_controller::{Kind, SystemRuntime, WorkerRuntime};
-use std::{fs, os::unix::fs::PermissionsExt};
+use std::{fs, io::Write, os::unix::fs::PermissionsExt};
 
 fn fake_systemctl(timestamp: &str, show_exit: i32) -> (tempfile::TempDir, String) {
     let dir = tempfile::tempdir().unwrap();
@@ -10,10 +10,13 @@ fn fake_systemctl(timestamp: &str, show_exit: i32) -> (tempfile::TempDir, String
     let script = format!(
         "#!/bin/sh\ncase \"$1\" in\n  list-units) printf '%s\\n' 'rp-w-rust-test.service loaded active running test' ;;\n  show) printf '%s\\n' '{timestamp}'; exit {show_exit} ;;\n  *) exit 2 ;;\nesac\n"
     );
-    fs::write(&path, script).unwrap();
-    let mut permissions = fs::metadata(&path).unwrap().permissions();
+    let mut pending = tempfile::NamedTempFile::new_in(&dir).unwrap();
+    pending.write_all(script.as_bytes()).unwrap();
+    pending.as_file().sync_all().unwrap();
+    let mut permissions = fs::metadata(pending.path()).unwrap().permissions();
     permissions.set_mode(0o755);
-    fs::set_permissions(&path, permissions).unwrap();
+    fs::set_permissions(pending.path(), permissions).unwrap();
+    drop(pending.persist(&path).unwrap());
     (dir, path.to_string_lossy().into_owned())
 }
 

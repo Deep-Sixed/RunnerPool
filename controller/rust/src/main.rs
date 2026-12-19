@@ -18,8 +18,11 @@ struct Args {
     config: PathBuf,
     #[arg(long, default_value = "/etc/runnerpool/github.token")]
     token_file: String,
-    #[arg(long)]
+    #[arg(long, conflicts_with = "list_workers")]
     check: bool,
+    /// Read-only inventory of local RunnerPool systemd units and their monotonic ages.
+    #[arg(long, conflicts_with = "check")]
+    list_workers: bool,
 }
 
 #[tokio::main]
@@ -37,6 +40,27 @@ async fn main() -> Result<()> {
             "config ok: repo={} container_label={} max={} vm_label={} vm_max={}",
             cfg.repo, cfg.label, cfg.max, cfg.label_vm, cfg.vm_max
         );
+        return Ok(());
+    }
+    if args.list_workers {
+        let runtime = SystemRuntime::new(&cfg);
+        for kind in [
+            runnerpool_controller::Kind::Container,
+            runnerpool_controller::Kind::Vm,
+        ] {
+            let workers = runnerpool_controller::WorkerRuntime::workers(&runtime, &kind).await?;
+            println!("kind={kind:?} discovered={}", workers.len());
+            for worker in workers {
+                let age = worker
+                    .age
+                    .map(|duration| format!("{:.3}s", duration.as_secs_f64()))
+                    .unwrap_or_else(|| "unknown".into());
+                println!(
+                    "  name={} active={} age={}",
+                    worker.name, worker.active, age
+                );
+            }
+        }
         return Ok(());
     }
     // Share the Bash autoscaler's lock paths. Running both controllers for a pool

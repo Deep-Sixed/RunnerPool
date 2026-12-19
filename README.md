@@ -90,6 +90,8 @@ registrations, or routing. It handles both configured labels. Optional controlle
 are `CONTROLLER_POLL_INTERVAL_S` (10), `CONTROLLER_ONLINE_TIMEOUT_S` (180),
 `CONTROLLER_IDLE_TIMEOUT_S` (300), and `CONTROLLER_MAX_JOB_S` (0, unlimited). A non-zero
 maximum job time stops the associated service-owned worker when the job exceeds it.
+Use `runnerpool-controller --list-workers` for a read-only check of local worker units and
+their monotonic ages before running qualification passes.
 
 For the design decision and MultiRunner comparison, see [ADR 0002](docs/adr/0002-rust-controller.md).
 
