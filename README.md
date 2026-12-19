@@ -15,12 +15,14 @@ A fixed runner fleet can serialize independent CI jobs and leave compute idle wh
 
 ## Investigation tracks
 
-1. Establish the host baseline: CPU, RAM, storage, virtualization and nested virtualization support.
-2. Compare separate runner services, rootless containers, Linux VMs and microVMs. Evaluate Windows-native virtualization and Linux under WSL separately; do not assume KVM is available under WSL.
-3. Evaluate GitHub job events, ephemeral registration and just-in-time runner configuration.
-4. Prototype a bounded pool with two concurrent test jobs, then benchmark startup latency, queue wait, throughput, memory and cleanup.
-5. Test failure recovery, cancellation, credential lifetime, isolation and resource exhaustion.
-6. Evaluate integration with existing projects only after the isolation and operational acceptance gates pass.
+| # | Track | State |
+|---|---|---|
+| 1 | Host baseline: CPU, RAM, storage, virtualization, nested virtualization | **Done** ([Phase 0 audit](docs/phase-0-p70-audit.md)) |
+| 2 | Compare runner services, rootless containers, VMs and microVMs | **Done for containers and Firecracker microVMs under WSL 2** ([ADR 0001](docs/adr/0001-worker-isolation-backend.md)); Windows-native virtualization not evaluated |
+| 3 | GitHub job events, ephemeral registration, just-in-time runner config | **Done**: single-use JIT runners, one label each, deleted after the job |
+| 4 | Bounded pool prototype and benchmarks | **Done** for containers (1–4 workers, [w1–w4](docs/benchmarks/)) and microVMs (single jobs, [micro-benchmarks](docs/benchmarks/)) |
+| 5 | Failure recovery, cancellation, credential lifetime, isolation, resource exhaustion | **Partly done**: cleanup, egress and credential handling verified; cancellation and exhaustion not systematically tested |
+| 6 | Integration with existing projects | **Not started**: waits for the gates below |
 
 ## Security boundaries
 
@@ -28,6 +30,37 @@ Public-repository code must be treated as potentially untrusted. Do not execute 
 
 ## Status
 
-Research and design only. No runner infrastructure has been provisioned. No virtualization backend or license has been selected.
+**Prototype, running on one host (P70) for benchmarks only.** Nothing here serves
+production CI yet: OmniLink's production runner is separate and was not changed.
+
+**Implemented** (`controller/`):
+
+- `runnerpool`: a controller for single-use JIT workers: spawn, autoscale on queued jobs,
+  stop, reap, metrics sampling and reports. Container workers are rootless Podman as
+  `rp-worker` (uid 2002); microVM workers are Firecracker under the jailer as `rp-vm`
+  (uid 2003).
+- Host setup: users, resource caps, and outbound rules that allow public hosts only, for
+  both worker uids.
+- MicroVM image build, launcher, and probes.
+
+**Tested on P70** (see [the Phase 1 log](docs/phase-1-log.md),
+[Phase 1E](docs/phase-1e-firecracker.md) and [benchmarks](docs/benchmarks/)): 14 real
+OmniLink jobs in containers and 4 in microVMs, all passed with nothing left behind;
+egress blocking for both uids; concurrency 1–4; CPU, memory and disk micro-benchmarks.
+
+**Decision:** [ADR 0001](docs/adr/0001-worker-isolation-backend.md) (accepted):
+containers for trusted CI, microVMs for untrusted or higher-risk work.
+
+**Gates still open before any real use:**
+
+- Untrusted public pull requests stay on GitHub-hosted runners until the owner decides
+  otherwise.
+- Moving OmniLink's production CI onto RunnerPool needs the owner's approval.
+- Cancellation, host restarts mid-job and resource exhaustion are not yet systematically
+  tested.
+- One host only; the controller is a shell script with no high availability.
+
+`tests/check.sh` runs shell syntax checks, ShellCheck and the security invariants (egress
+coverage for every worker uid, among others); CI runs it on every push.
 
 - Phase 0, the P70 hardware and virtualization audit: [docs/phase-0-p70-audit.md](docs/phase-0-p70-audit.md).
