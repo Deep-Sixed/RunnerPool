@@ -3,7 +3,7 @@ Description=RunnerPool worker controller
 Wants=network-online.target
 Wants=user@2002.service
 After=network-online.target runnerpool-egress.service user@2002.service
-ConditionPathIsExecutable=/usr/local/sbin/runnerpool-controller
+ConditionFileIsExecutable=/usr/local/sbin/runnerpool-controller
 ConditionPathExists=/etc/runnerpool/runnerpool.conf
 ConditionPathExists=/etc/runnerpool/github.token
 
