@@ -5,13 +5,14 @@
 #   runnerpool autoscale MAX [IDLE_EXIT_S] [container|vm]
 #                               keep up to MAX workers while jobs for their label are queued
 #                               (container: LABEL, the default; vm: LABEL_VM, microVM workers);
-#                               single-use workers are replaced as they finish; exits
-#                               (and reaps) after IDLE_EXIT_S seconds with no work (default 300)
+#                               single-use workers are replaced as they finish; after
+#                               IDLE_EXIT_S seconds with no work (default 300) it stops the idle
+#                               workers it started itself and exits. One autoscaler per kind.
 #   runnerpool status           local workers and the repo's LABEL runners
-#   runnerpool reap             stop local container workers, delete idle rp-w-* registrations
+#   runnerpool reap             stop ALL local container workers, delete idle rp-w-* registrations
 #   runnerpool spawn-vm N [LABEL]  start N single-use microVM workers (label LABEL_VM by default)
 #   runnerpool stop NAME        stop one worker (rp-w-* or rp-v-*) and delete its registration
-#   runnerpool stop-vms         stop every microVM worker and delete their registrations
+#   runnerpool stop-vms         stop ALL microVM workers and delete their registrations
 #   runnerpool selftest         one unregistered container: isolation checks (no token)
 #   runnerpool sample TAG | sample-stop TAG
 #                               5 s host metrics to /var/log/runnerpool/metrics-TAG.csv
@@ -66,10 +67,37 @@ gh() { # gh METHOD PATH [JSON]
 asu() { runuser -u $U -- env XDG_RUNTIME_DIR=/run/user/$UID_ HOME=/home/$U "$@"; }
 units() { systemctl list-units --plain --no-legend 'rp-w-*.service' | awk '$3=="active"{print $1}'; }
 running() { units | wc -l; }
-runners_json() { gh GET "/actions/runners?per_page=100"; }
+# gh_pages PATH KEY: every page of a list endpoint, merged into {KEY: [...]}. Fails (non-zero)
+# on any API error, so callers never act on a partial list.
+gh_pages() {
+  local p=1 sep='?' out all='[]' n
+  case "$1" in *\?*) sep='&' ;; esac
+  while :; do
+    out=$(gh GET "$1${sep}per_page=100&page=$p") || return 1
+    n=$(jq --arg k "$2" '.[$k] | length' <<<"$out") || return 1
+    all=$(jq -c --arg k "$2" --argjson a "$all" '$a + .[$k]' <<<"$out") || return 1
+    [ "$n" -lt 100 ] && break
+    p=$((p + 1)); [ "$p" -le 20 ] || { echo "more than 20 pages at $1" >&2; return 1; }
+  done
+  jq -nc --arg k "$2" --argjson a "$all" '{($k): $a}'
+}
+runners_json() { gh_pages /actions/runners runners; }
+# Spawning holds one host-wide lock from the capacity check until the workers' units exist,
+# so concurrent spawn, spawn-vm and autoscale calls cannot together exceed MAX or VM_MAX.
+SPAWN_LOCK=/run/lock/runnerpool-spawn.lock
+with_spawn_lock() {
+  local rc=0
+  exec 9>>"$SPAWN_LOCK"
+  flock -w 300 9 || { echo "spawn lock busy for 300 s" >&2; exec 9>&-; return 1; }
+  "$@" || rc=$?
+  exec 9>&-
+  return $rc
+}
+vm_running() { systemctl list-units --plain --no-legend 'rp-v-*.service' | awk '$3=="active"' | wc -l; }
 
 spawn_one() {
   local name="rp-w-$(date +%H%M%S)-$RANDOM" t0; t0=$(date +%s.%N)
+  SPAWNED=$name
   local body; body=$(jq -nc --arg n "$name" --arg l "$LABEL" '{name:$n, runner_group_id:1, labels:[$l], work_folder:"_work"}')
   local jit; jit=$(gh POST /actions/runners/generate-jitconfig "$body" | jq -r .encoded_jit_config)
   [ -n "$jit" ] && [ "$jit" != null ] || { echo "JIT config failed for $name" >&2; ev "spawn-failed $name"; return 1; }
@@ -97,6 +125,7 @@ spawn_one() {
 
 spawn_vm_one() { # a single-use microVM worker (Phase 1E); label defaults to LABEL_VM
   local label=$1 name="rp-v-$(date +%H%M%S)-$RANDOM" t0; t0=$(date +%s.%N)
+  SPAWNED=$name
   local body; body=$(jq -nc --arg n "$name" --arg l "$label" '{name:$n, runner_group_id:1, labels:[$l], work_folder:"_work"}')
   local jit; jit=$(gh POST /actions/runners/generate-jitconfig "$body" | jq -r .encoded_jit_config)
   [ -n "$jit" ] && [ "$jit" != null ] || { echo "JIT config failed for $name" >&2; ev "spawn-failed $name"; return 1; }
@@ -116,11 +145,15 @@ spawn_vm_one() { # a single-use microVM worker (Phase 1E); label defaults to LAB
 }
 
 queued_jobs() { # queued_jobs [LABEL] — jobs waiting for LABEL across the repo's queued/in-progress runs
-  local n=0 id l=${1:-$LABEL}
+  # Every page of runs and jobs; returns non-zero on any API error (rate limit, 5xx, partial
+  # response) instead of a low count.
+  local n=0 id ids jobs c l=${1:-$LABEL}
   for s in queued in_progress; do
-    for id in $(gh GET "/actions/runs?status=$s&per_page=50" | jq -r '.workflow_runs[].id'); do
-      n=$((n + $(gh GET "/actions/runs/$id/jobs?filter=latest&per_page=100" |
-        jq --arg l "$l" '[.jobs[] | select(.status=="queued" and any(.labels[]; .==$l))] | length')))
+    ids=$(gh_pages "/actions/runs?status=$s" workflow_runs | jq -r '.workflow_runs[].id') || return 1
+    for id in $ids; do
+      jobs=$(gh_pages "/actions/runs/$id/jobs?filter=latest" jobs) || return 1
+      c=$(jq --arg l "$l" '[.jobs[] | select(.status=="queued" and any(.labels[]; .==$l))] | length' <<<"$jobs") || return 1
+      n=$((n + c))
     done
   done
   echo $n
@@ -128,15 +161,22 @@ queued_jobs() { # queued_jobs [LABEL] — jobs waiting for LABEL across the repo
 
 case "${1:-}" in
   spawn)
-    n=${2:-1}; have=$(running)
-    [ $((n + have)) -le "$MAX" ] || { echo "refusing: $have running + $n > max $MAX" >&2; exit 1; }
-    systemctl start user@$UID_.service runnerpool-egress.service
-    for _ in $(seq "$n"); do spawn_one; done ;;
+    n=${2:-1}
+    do_spawn() {
+      local have; have=$(running)
+      [ $((n + have)) -le "$MAX" ] || { echo "refusing: $have running + $n > max $MAX" >&2; return 1; }
+      systemctl start user@$UID_.service runnerpool-egress.service
+      for _ in $(seq "$n"); do spawn_one; done
+    }
+    with_spawn_lock do_spawn ;;
   spawn-vm) # spawn-vm N [LABEL]
     n=${2:-1}; label=${3:-$LABEL_VM}
-    have=$(systemctl list-units --plain --no-legend 'rp-v-*.service' | awk '$3=="active"' | wc -l)
-    [ $((n + have)) -le "$VM_MAX" ] || { echo "refusing: $have VMs running + $n > max $VM_MAX" >&2; exit 1; }
-    for _ in $(seq "$n"); do spawn_vm_one "$label"; done ;;
+    do_spawn_vm() {
+      local have; have=$(vm_running)
+      [ $((n + have)) -le "$VM_MAX" ] || { echo "refusing: $have VMs running + $n > max $VM_MAX" >&2; return 1; }
+      for _ in $(seq "$n"); do spawn_vm_one "$label"; done
+    }
+    with_spawn_lock do_spawn_vm ;;
   stop) # stop NAME — stop one worker (container rp-w-* or microVM rp-v-*) and remove its registration
     name=${2:?worker name}; case "$name" in rp-w-*|rp-v-*) ;; *) echo "not a RunnerPool worker" >&2; exit 1;; esac
     case "$name" in rp-w-*) asu podman stop -t 20 "$name" >/dev/null 2>&1 || true;; esac
@@ -155,25 +195,50 @@ case "${1:-}" in
                  act_n() { running; }
                  add_one() { spawn_one >/dev/null; } ;;
       vm)        lbl=$LABEL_VM; pre=rp-v-; cap=$VM_MAX
-                 act_n() { systemctl list-units --plain --no-legend 'rp-v-*.service' | awk '$3=="active"' | wc -l; }
+                 act_n() { vm_running; }
                  add_one() { spawn_vm_one "$LABEL_VM" >/dev/null; } ;;
       *) echo "kind must be container or vm" >&2; exit 1 ;;
     esac
     [ "$want" -le "$cap" ] || { echo "max for $kind is $cap" >&2; exit 1; }
+    # One autoscaler per kind: a second one would double-count demand.
+    exec 8>>"/run/lock/runnerpool-autoscale-$kind.lock"
+    flock -n 8 || { echo "an autoscaler for $kind is already running" >&2; exit 1; }
     systemctl start user@$UID_.service runnerpool-egress.service
     ev "autoscale start kind=$kind label=$lbl max=$want idle_exit=$idle_exit"; last=$(date +%s)
+    OWNED=()   # workers this autoscaler started; at idle exit it stops only these
+    # Capacity is re-read under the spawn lock, so manual spawns cannot push it past the cap.
+    add_batch() {
+      local act room n
+      act=$(act_n); room=$(( want - act )); n=$add; [ "$n" -gt "$room" ] && n=$room
+      [ "$n" -gt 0 ] || return 0
+      ev "autoscale kind=$kind queued=$q idle=$idle busy=$busy active=$act add=$n"
+      for _ in $(seq "$n"); do
+        SPAWNED=; add_one || true
+        if [ -n "$SPAWNED" ]; then OWNED+=("$SPAWNED"); fi
+      done
+      return 0
+    }
     while :; do
-      q=$(queued_jobs "$lbl"); r=$(runners_json)
+      # On any API error (rate limit, 5xx, partial page) skip the round rather than act on
+      # partial numbers.
+      if ! { q=$(queued_jobs "$lbl") && r=$(runners_json); }; then
+        ev "autoscale kind=$kind api-error; retrying in 60 s"; sleep 60; continue
+      fi
       idle=$(jq --arg p "$pre" '[.runners[] | select((.name|startswith($p)) and .status=="online" and (.busy|not))] | length' <<<"$r")
       busy=$(jq --arg p "$pre" '[.runners[] | select((.name|startswith($p)) and .busy)] | length' <<<"$r")
-      act=$(act_n); add=$(( q - idle )); room=$(( want - act )); [ $add -gt $room ] && add=$room
-      [ $add -gt 0 ] && { ev "autoscale kind=$kind queued=$q idle=$idle busy=$busy active=$act add=$add"; for _ in $(seq $add); do add_one || true; done; }
+      add=$(( q - idle ))
+      if [ $add -gt 0 ]; then with_spawn_lock add_batch || ev "autoscale kind=$kind spawn lock busy; retrying"; fi
       [ $((q + busy)) -gt 0 ] && last=$(date +%s)
       if [ $(( $(date +%s) - last )) -ge "$idle_exit" ]; then
-        ev "autoscale kind=$kind idle; stopping its workers"
-        if [ "$kind" = vm ]; then
-          "$0" stop-vms >/dev/null || true
-        else "$0" reap; fi
+        ev "autoscale kind=$kind idle; stopping the idle workers it started (${#OWNED[@]} started in total)"
+        r=$(runners_json) || r='{"runners":[]}'
+        for w in "${OWNED[@]}"; do
+          systemctl is-active --quiet "$w.service" || continue
+          if jq -e --arg n "$w" '.runners[] | select(.name==$n and .busy)' <<<"$r" >/dev/null; then
+            ev "autoscale kind=$kind leaves busy $w running"; continue
+          fi
+          "$0" stop "$w" >/dev/null || true
+        done
         ev "autoscale kind=$kind stop"; exit 0
       fi
       sleep 10
