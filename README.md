@@ -90,6 +90,12 @@ registrations, or routing. It handles both configured labels. Optional controlle
 are `CONTROLLER_POLL_INTERVAL_S` (10), `CONTROLLER_ONLINE_TIMEOUT_S` (180),
 `CONTROLLER_IDLE_TIMEOUT_S` (300), and `CONTROLLER_MAX_JOB_S` (0, unlimited). A non-zero
 maximum job time stops the associated service-owned worker when the job exceeds it.
+Firecracker admission also reads `VM_MEM` (4096 MiB by default) and
+`VM_MEMORY_RESERVE_MIB` (4096 MiB by default). Before starting a VM, the controller requires
+the configured reserve plus the unallocated commitments for active or starting VMs to fit
+within available memory. On WSL it uses the lower of Linux `MemAvailable` and Windows free
+physical memory; a failed or malformed memory query defers new VM starts and retries on the
+next poll. Existing jobs are left running if free memory later falls.
 Use `runnerpool-controller --list-workers` for a read-only check of local worker units and
 their monotonic ages before running qualification passes.
 

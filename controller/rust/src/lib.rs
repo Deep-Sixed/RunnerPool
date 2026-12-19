@@ -46,6 +46,8 @@ pub struct Config {
     pub max: usize,
     pub label_vm: String,
     pub vm_max: usize,
+    pub vm_mem_mib: usize,
+    pub vm_memory_reserve_mib: usize,
     pub poll_interval: Duration,
     pub online_timeout: Duration,
     pub idle_timeout: Duration,
@@ -114,6 +116,8 @@ impl Config {
             max: number("MAX", 4)?,
             label_vm,
             vm_max: number("VM_MAX", 2)?,
+            vm_mem_mib: number("VM_MEM", 4096)?,
+            vm_memory_reserve_mib: number("VM_MEMORY_RESERVE_MIB", 4096)?,
             poll_interval: secs("CONTROLLER_POLL_INTERVAL_S", 10)?,
             online_timeout: secs("CONTROLLER_ONLINE_TIMEOUT_S", 180)?,
             idle_timeout: secs("CONTROLLER_IDLE_TIMEOUT_S", 300)?,
@@ -194,6 +198,25 @@ pub struct Snapshot {
     pub jobs: Vec<Job>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct MemorySnapshot {
+    pub linux_available_bytes: u64,
+    /// Present on WSL. Admission uses the lower of Linux and Windows availability.
+    pub windows_available_bytes: Option<u64>,
+    /// VM memory already charged to RunnerPool cgroups.
+    pub vm_cgroup_used_bytes: u64,
+    pub vm_cgroup_count: usize,
+}
+
+impl MemorySnapshot {
+    fn available_bytes(&self) -> u64 {
+        self.windows_available_bytes
+            .map_or(self.linux_available_bytes, |windows| {
+                self.linux_available_bytes.min(windows)
+            })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ReconcileReport {
     pub kind: Kind,
@@ -202,6 +225,7 @@ pub struct ReconcileReport {
     pub idle: usize,
     pub starting: usize,
     pub spawned: usize,
+    pub deferred: Option<String>,
     pub stopped: Vec<String>,
     pub deregistered: Vec<String>,
 }
@@ -217,6 +241,7 @@ pub trait WorkerRuntime: Send + Sync {
     async fn workers(&self, kind: &Kind) -> Result<Vec<Worker>>;
     async fn spawn(&self, kind: &Kind, count: usize) -> Result<()>;
     async fn stop(&self, kind: &Kind, name: &str) -> Result<()>;
+    async fn memory_snapshot(&self) -> Result<MemorySnapshot>;
 }
 
 pub struct GitHub {
@@ -462,6 +487,9 @@ impl WorkerRuntime for SystemRuntime {
     async fn stop(&self, _kind: &Kind, name: &str) -> Result<()> {
         run_command(&self.runnerpool, &["stop", name]).await
     }
+    async fn memory_snapshot(&self) -> Result<MemorySnapshot> {
+        self.read_memory_snapshot().await
+    }
 }
 
 pub struct SystemRuntime {
@@ -474,6 +502,140 @@ impl SystemRuntime {
             runnerpool: cfg.runnerpool_command.clone(),
             systemctl: "systemctl".into(),
         }
+    }
+
+    async fn read_memory_snapshot(&self) -> Result<MemorySnapshot> {
+        let meminfo = std::fs::read_to_string("/proc/meminfo").context("read /proc/meminfo")?;
+        let linux_available_bytes = parse_mem_available(&meminfo)?;
+        let os_release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .context("read /proc/sys/kernel/osrelease for WSL detection")?
+            .to_ascii_lowercase();
+        let windows_available_bytes = if os_release.contains("microsoft") {
+            let output = timeout(
+                Duration::from_secs(5),
+                Command::new("powershell.exe")
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        "[Console]::Write([string]((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory * 1024))",
+                    ])
+                    .output(),
+            )
+            .await
+            .context("Windows host memory query timed out")?
+            .context("start powershell.exe for Windows host memory query")?;
+            if !output.status.success() {
+                bail!(
+                    "Windows host memory query failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+            Some(parse_windows_free_memory(&String::from_utf8_lossy(
+                &output.stdout,
+            ))?)
+        } else {
+            None
+        };
+
+        let root = Path::new("/sys/fs/cgroup/runnerpool-vm");
+        let mut vm_cgroup_used_bytes = 0u64;
+        let mut vm_cgroup_count = 0usize;
+        match std::fs::read_dir(root) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry.context("read RunnerPool VM cgroup entry")?;
+                    if !entry
+                        .file_type()
+                        .context("read RunnerPool VM cgroup type")?
+                        .is_dir()
+                    {
+                        continue;
+                    }
+                    vm_cgroup_count += 1;
+                    let value = std::fs::read_to_string(entry.path().join("memory.current"))
+                        .with_context(|| {
+                            format!(
+                                "read memory.current for {}",
+                                entry.file_name().to_string_lossy()
+                            )
+                        })?;
+                    vm_cgroup_used_bytes = vm_cgroup_used_bytes
+                        .checked_add(
+                            value
+                                .trim()
+                                .parse::<u64>()
+                                .context("parse VM cgroup memory.current")?,
+                        )
+                        .context("sum VM cgroup memory.current")?;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err).context("read RunnerPool VM cgroup directory"),
+        }
+        Ok(MemorySnapshot {
+            linux_available_bytes,
+            windows_available_bytes,
+            vm_cgroup_used_bytes,
+            vm_cgroup_count,
+        })
+    }
+}
+
+fn parse_mem_available(meminfo: &str) -> Result<u64> {
+    let line = meminfo
+        .lines()
+        .find(|line| line.starts_with("MemAvailable:"))
+        .context("/proc/meminfo has no MemAvailable field")?;
+    let kib = line
+        .split_whitespace()
+        .nth(1)
+        .context("MemAvailable has no value")?
+        .parse::<u64>()
+        .context("parse MemAvailable KiB")?;
+    kib.checked_mul(1024)
+        .context("MemAvailable byte count overflow")
+}
+
+fn parse_windows_free_memory(value: &str) -> Result<u64> {
+    value
+        .trim()
+        .parse::<u64>()
+        .context("parse Windows free physical memory bytes")
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    #[test]
+    fn parses_linux_mem_available_in_bytes() {
+        assert_eq!(
+            parse_mem_available("MemTotal: 1000 kB\nMemAvailable: 256 kB\n").unwrap(),
+            262_144
+        );
+    }
+
+    #[test]
+    fn missing_or_malformed_linux_memory_is_an_error() {
+        assert!(parse_mem_available("MemFree: 100 kB\n").is_err());
+        assert!(parse_mem_available("MemAvailable: unknown kB\n").is_err());
+    }
+
+    #[test]
+    fn admission_uses_the_lower_linux_or_windows_available_memory() {
+        let snapshot = MemorySnapshot {
+            linux_available_bytes: 10,
+            windows_available_bytes: Some(4),
+            ..MemorySnapshot::default()
+        };
+        assert_eq!(snapshot.available_bytes(), 4);
+    }
+
+    #[test]
+    fn malformed_windows_memory_is_an_error() {
+        assert_eq!(parse_windows_free_memory("12345\r\n").unwrap(), 12_345);
+        assert!(parse_windows_free_memory("unavailable").is_err());
     }
 }
 async fn run_command(program: &str, args: &[&str]) -> Result<()> {
@@ -652,11 +814,58 @@ impl<G: GitHubApi, R: WorkerRuntime> Controller<G, R> {
         let supply = idle.saturating_add(starting);
         let demand = queued.saturating_sub(supply);
         let room = kind.cap(&self.cfg).saturating_sub(active);
-        let spawned = demand.min(room);
+        let static_target = demand.min(room);
+        let mut spawned = static_target;
+        let mut deferred = None;
+        if kind == Kind::Vm && spawned > 0 {
+            match self.runtime.memory_snapshot().await {
+                Ok(memory) => {
+                    let commitment = (self.cfg.vm_mem_mib as u64)
+                        .saturating_add(128)
+                        .saturating_mul(1024 * 1024);
+                    let reserve =
+                        (self.cfg.vm_memory_reserve_mib as u64).saturating_mul(1024 * 1024);
+                    let committed_count = active.max(memory.vm_cgroup_count) as u64;
+                    // Actual cgroup usage is already reflected in host availability. Reserve
+                    // only the unallocated portion of active/starting VM commitments.
+                    let outstanding = commitment
+                        .saturating_mul(committed_count)
+                        .saturating_sub(memory.vm_cgroup_used_bytes);
+                    let safe = memory
+                        .available_bytes()
+                        .saturating_sub(reserve)
+                        .saturating_sub(outstanding);
+                    let memory_room = if commitment == 0 {
+                        0
+                    } else {
+                        (safe / commitment) as usize
+                    };
+                    spawned = spawned.min(memory_room);
+                    if memory_room < static_target {
+                        deferred = Some(format!(
+                            "memory capacity allows {spawned} of {static_target} requested VM starts: available={}MiB reserve={}MiB outstanding_vm_commitment={}MiB next_vm_commitment={}MiB",
+                            memory.available_bytes() / (1024 * 1024),
+                            reserve / (1024 * 1024),
+                            outstanding / (1024 * 1024),
+                            commitment / (1024 * 1024),
+                        ));
+                    }
+                }
+                Err(err) => {
+                    spawned = 0;
+                    deferred = Some(format!(
+                        "memory telemetry unavailable; deferring VM provisioning: {err:#}"
+                    ));
+                }
+            }
+        }
         if spawned > 0 {
             self.runtime.spawn(&kind, spawned).await?;
         }
-        info!(kind=?kind, queued, active, idle, starting, spawned, "reconciled worker pool");
+        if let Some(reason) = &deferred {
+            warn!(kind=?kind, %reason, "worker provisioning deferred");
+        }
+        info!(kind=?kind, queued, active, idle, starting, spawned, deferred=?deferred, "reconciled worker pool");
         Ok(ReconcileReport {
             kind,
             queued,
@@ -664,6 +873,7 @@ impl<G: GitHubApi, R: WorkerRuntime> Controller<G, R> {
             idle,
             starting,
             spawned,
+            deferred,
             stopped,
             deregistered,
         })

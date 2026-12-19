@@ -1,8 +1,8 @@
 use anyhow::{Result, bail};
 use chrono::{Duration as ChronoDuration, Utc};
 use runnerpool_controller::{
-    Config, Controller, GitHubApi, Job, Kind, ReconcileReport, Runner, RunnerLabel, Snapshot,
-    Worker, WorkerRuntime,
+    Config, Controller, GitHubApi, Job, Kind, MemorySnapshot, ReconcileReport, Runner, RunnerLabel,
+    Snapshot, Worker, WorkerRuntime,
 };
 use std::{collections::HashMap, sync::Mutex, time::Duration};
 
@@ -13,6 +13,8 @@ fn config() -> Config {
         max: 3,
         label_vm: "runnerpool-vm".into(),
         vm_max: 2,
+        vm_mem_mib: 4096,
+        vm_memory_reserve_mib: 1024,
         poll_interval: Duration::from_secs(10),
         online_timeout: Duration::from_secs(120),
         idle_timeout: Duration::from_secs(300),
@@ -62,6 +64,8 @@ struct FakeRuntime {
     workers: Mutex<HashMap<String, Vec<Worker>>>,
     spawned: Mutex<Vec<(String, usize)>>,
     stopped: Mutex<Vec<String>>,
+    memory: Mutex<MemorySnapshot>,
+    memory_error: Mutex<Option<String>>,
 }
 #[async_trait::async_trait]
 impl WorkerRuntime for FakeRuntime {
@@ -89,6 +93,12 @@ impl WorkerRuntime for FakeRuntime {
             }
         }
         Ok(())
+    }
+    async fn memory_snapshot(&self) -> Result<MemorySnapshot> {
+        if let Some(error) = self.memory_error.lock().unwrap().clone() {
+            bail!("{error}");
+        }
+        Ok(self.memory.lock().unwrap().clone())
     }
 }
 
@@ -264,6 +274,116 @@ async fn queued_demand_never_exceeds_hard_worker_cap() {
         *c.runtime.spawned.lock().unwrap(),
         vec![("rp-w-".into(), 2)]
     );
+}
+
+#[tokio::test]
+async fn vm_admission_defers_when_reserve_and_starting_commitments_exhaust_memory_then_resumes() {
+    let gh = FakeGitHub::default();
+    gh.set(
+        &Kind::Vm,
+        Snapshot {
+            runners: vec![],
+            jobs: (0..3).map(|_| queued(&["runnerpool-vm"])).collect(),
+        },
+    );
+    let rt = FakeRuntime::default();
+    let mut cfg = config();
+    cfg.vm_max = 2;
+    cfg.vm_mem_mib = 4096;
+    cfg.vm_memory_reserve_mib = 2048;
+    *rt.memory.lock().unwrap() = MemorySnapshot {
+        linux_available_bytes: 14 * 1024 * 1024 * 1024,
+        windows_available_bytes: Some(6000 * 1024 * 1024),
+        vm_cgroup_used_bytes: 0,
+        vm_cgroup_count: 0,
+    };
+    let mut c = Controller::new(cfg, gh, rt);
+
+    let deferred = c.reconcile(Kind::Vm, Utc::now()).await.unwrap();
+    assert_eq!(deferred.spawned, 0);
+    assert!(
+        deferred
+            .deferred
+            .as_deref()
+            .unwrap()
+            .contains("memory capacity allows 0 of 2")
+    );
+    assert!(c.runtime.spawned.lock().unwrap().is_empty());
+
+    *c.runtime.memory.lock().unwrap() = MemorySnapshot {
+        linux_available_bytes: 14 * 1024 * 1024 * 1024,
+        windows_available_bytes: Some(8 * 1024 * 1024 * 1024),
+        vm_cgroup_used_bytes: 0,
+        vm_cgroup_count: 0,
+    };
+    let partial = c.reconcile(Kind::Vm, Utc::now()).await.unwrap();
+    assert_eq!(partial.spawned, 1);
+    assert!(partial.deferred.as_deref().unwrap().contains("1 of 2"));
+
+    *c.runtime.memory.lock().unwrap() = MemorySnapshot {
+        linux_available_bytes: 14 * 1024 * 1024 * 1024,
+        windows_available_bytes: Some(14 * 1024 * 1024 * 1024),
+        vm_cgroup_used_bytes: 0,
+        vm_cgroup_count: 0,
+    };
+    let resumed = c.reconcile(Kind::Vm, Utc::now()).await.unwrap();
+    assert_eq!(resumed.spawned, 2);
+    assert!(resumed.deferred.is_none());
+}
+
+#[tokio::test]
+async fn vm_admission_reserves_memory_for_starting_workers() {
+    let gh = FakeGitHub::default();
+    gh.set(
+        &Kind::Vm,
+        Snapshot {
+            runners: vec![],
+            jobs: (0..5).map(|_| queued(&["runnerpool-vm"])).collect(),
+        },
+    );
+    let rt = FakeRuntime::default();
+    *rt.workers
+        .lock()
+        .unwrap()
+        .entry("rp-v-".into())
+        .or_default() = vec![worker("rp-v-rust-starting", true, 2)];
+    *rt.memory.lock().unwrap() = MemorySnapshot {
+        linux_available_bytes: 10 * 1024 * 1024 * 1024,
+        windows_available_bytes: Some(10 * 1024 * 1024 * 1024),
+        vm_cgroup_used_bytes: 0,
+        vm_cgroup_count: 0,
+    };
+    let mut cfg = config();
+    cfg.vm_memory_reserve_mib = 1024;
+    let mut c = Controller::new(cfg, gh, rt);
+    let report = c.reconcile(Kind::Vm, Utc::now()).await.unwrap();
+    assert_eq!(report.starting, 1);
+    assert_eq!(report.spawned, 1);
+}
+
+#[tokio::test]
+async fn unavailable_memory_telemetry_fails_closed_without_stopping_workers() {
+    let gh = FakeGitHub::default();
+    gh.set(
+        &Kind::Vm,
+        Snapshot {
+            runners: vec![],
+            jobs: vec![queued(&["runnerpool-vm"])],
+        },
+    );
+    let rt = FakeRuntime::default();
+    *rt.memory_error.lock().unwrap() = Some("Windows host query failed".into());
+    let mut c = Controller::new(config(), gh, rt);
+    let report = c.reconcile(Kind::Vm, Utc::now()).await.unwrap();
+    assert_eq!(report.spawned, 0);
+    assert!(
+        report
+            .deferred
+            .as_deref()
+            .unwrap()
+            .contains("telemetry unavailable")
+    );
+    assert!(c.runtime.stopped.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

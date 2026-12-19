@@ -9,6 +9,8 @@ fn config(server: &Server, token_file: &std::path::Path) -> Config {
         max: 4,
         label_vm: "runnerpool-vm".into(),
         vm_max: 2,
+        vm_mem_mib: 4096,
+        vm_memory_reserve_mib: 4096,
         poll_interval: Duration::from_secs(10),
         online_timeout: Duration::from_secs(120),
         idle_timeout: Duration::from_secs(300),
