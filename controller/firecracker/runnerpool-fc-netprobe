@@ -22,12 +22,10 @@ ev() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" "$*" | tee -a $LOG;
 LAN_GW=$(ip -4 route show default | awk '{print $3; exit}')
 HOST_IP=$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')
 
-# Egress filter: extend the RunnerPool table to uid 2003 (idempotent).
-if ! grep -q '2002, 2003' /etc/runnerpool/egress.nft; then
-  sed -i 's/meta skuid 2002 /meta skuid { 2002, 2003 } /' /etc/runnerpool/egress.nft
-  sed -i 's/(uid 2002)/(uid 2002: container workers, uid 2003: microVM slirp4netns)/' /etc/runnerpool/egress.nft
-fi
+# Egress filter: setup-host.sh writes rules for uids 2002 and 2003; load them and refuse to
+# probe if uid 2003 is not covered.
 nft -f /etc/runnerpool/egress.nft
+grep -q 'skuid { 2002, 2003 }' /etc/runnerpool/egress.nft || { ev "$ID egress.nft does not cover uid 2003; run setup-host.sh"; exit 3; }
 
 # Network probe rootfs (once): static resolver and /sbin/rp-netinit.
 P=$IMG/rootfs-net.ext4

@@ -32,6 +32,10 @@ RIMG=$IMG/runner-2.339.0.ext4; JAIL=/srv/runnerpool-jail; LOG=/var/log/runnerpoo
 ID=rpvm-run-$(date +%H%M%S)-$$
 ev() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" "$*" | tee -a $LOG; }
 [ -f "$RIMG" ] || { echo "no runner image; run build-runner-image.sh"; exit 1; }
+# Fail closed: the VM's only uplink is slirp4netns running as uid 2003, so the host's egress
+# rules (setup-host.sh) must match uid 2003 on all three reject rules before a VM may start.
+[ "$(nft list table inet runnerpool 2>/dev/null | grep -cE 'skuid (2003|\{[^}]*2003[^}]*\}) .*reject')" -ge 3 ] ||
+  { ev "$ID refused: egress table inet runnerpool does not cover uid 2003 (run setup-host.sh)"; exit 3; }
 case "$MODE" in
   test) SECRET=TEST ;;
   bench) SECRET=BENCH ;;

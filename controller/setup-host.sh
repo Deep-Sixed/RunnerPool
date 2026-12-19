@@ -4,7 +4,8 @@
 # Touches nothing of the production runner's (user, registration, credentials, unit).
 #
 # - user rp-worker (uid 2002), its own subuid range and a 40 GiB loop-mounted home (disk quota);
-# - outbound rules for uid 2002, identical to the production runner's;
+# - outbound rules for uid 2002 (container workers) and uid 2003 (microVM workers' slirp4netns
+#   uplink, see firecracker/setup-firecracker.sh), identical to the production runner's;
 # - aggregate cap for all test workers on user@2002.service (CPU 600%, 12 GiB, no swap):
 #   rootless Podman puts every container of rp-worker under that unit, not under the
 #   transient units in runnerpool.slice (which hold only the podman client processes);
@@ -34,14 +35,16 @@ loginctl enable-linger $U
 
 install -d -m 755 /etc/runnerpool
 cat > /etc/runnerpool/egress.nft <<'EOF'
-# Outbound rules for RunnerPool test workers (uid 2002); same policy as the production
-# runner's: public hosts only, no local/LAN/Tailscale (CGNAT)/IPv6.
+# Outbound rules for RunnerPool test workers (uid 2002: container workers, uid 2003: microVM
+# slirp4netns); same policy as the production runner's: public hosts only, no
+# local/LAN/Tailscale (CGNAT)/IPv6. runnerpool-fc-runner refuses to start a microVM unless
+# the live table covers uid 2003.
 add table inet runnerpool
 flush table inet runnerpool
 add chain inet runnerpool output { type filter hook output priority 0; policy accept; }
-add rule inet runnerpool output meta skuid 2002 fib daddr type local counter reject
-add rule inet runnerpool output meta skuid 2002 ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } counter reject
-add rule inet runnerpool output meta skuid 2002 meta nfproto ipv6 counter reject
+add rule inet runnerpool output meta skuid { 2002, 2003 } fib daddr type local counter reject
+add rule inet runnerpool output meta skuid { 2002, 2003 } ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } counter reject
+add rule inet runnerpool output meta skuid { 2002, 2003 } meta nfproto ipv6 counter reject
 EOF
 cat > /etc/systemd/system/runnerpool-egress.service <<'EOF'
 [Unit]

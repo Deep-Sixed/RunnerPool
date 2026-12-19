@@ -67,7 +67,11 @@ so the design avoids it.
 - **Forwarding and NAT:** switched on **inside that namespace only**. Traffic leaves P70
   as ordinary sockets owned by uid 2003, so the existing RunnerPool egress table (now
   covering uids 2002 and 2003) applies the same policy as for container workers: public
-  hosts only.
+  hosts only. (Until 2026-12-19 uid 2003 was added to the live rules by
+  `runnerpool-fc-netprobe` editing `/etc/runnerpool/egress.nft`, while `setup-host.sh`
+  still wrote uid 2002 only, so re-running it would have dropped the microVM rules.
+  `setup-host.sh` now writes both uids, the launcher refuses to start a VM unless the
+  live table covers uid 2003, and `tests/check.sh` checks it in CI.)
 - **Jailer:** Firecracker's jailer runs as root. It creates a chroot (kernel and root
   filesystem hard-linked in), a new PID namespace, and a cgroup (`runnerpool-vm/<id>`,
   1 CPU, 640 MiB, all VMs together capped at 2 CPUs and 4 GiB). It joins the namespace

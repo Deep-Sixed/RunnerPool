@@ -62,4 +62,10 @@ EOF
   mv "$P.tmp" "$P"
 fi
 chown -R rp-vm:rp-vm "$IMG"
+# The microVM uplink runs as uid 2003; setup-host.sh's egress rules must cover it.
+if nft list table inet runnerpool 2>/dev/null | grep -q 'skuid { 2002, 2003 }'; then
+  echo "egress rules cover uid 2003"
+else
+  echo "WARNING: egress table inet runnerpool does not cover uid 2003; run setup-host.sh (microVMs will refuse to start)"
+fi
 echo "setup done"
