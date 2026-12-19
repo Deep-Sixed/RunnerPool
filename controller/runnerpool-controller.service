@@ -1,0 +1,26 @@
+[Unit]
+Description=RunnerPool worker controller
+Wants=network-online.target
+Wants=user@2002.service
+After=network-online.target runnerpool-egress.service user@2002.service
+ConditionFileIsExecutable=/usr/local/sbin/runnerpool-controller
+ConditionPathExists=/etc/runnerpool/runnerpool.conf
+ConditionPathExists=/etc/runnerpool/github.token
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/runnerpool-controller --config /etc/runnerpool/runnerpool.conf --token-file /etc/runnerpool/github.token
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=20s
+User=root
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/run/runnerpool /run/lock /run/user/2002 /home/rp-worker/.local/share/containers /var/log/runnerpool
+PrivateTmp=yes
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

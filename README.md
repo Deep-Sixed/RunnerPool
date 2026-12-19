@@ -30,8 +30,8 @@ Public-repository code must be treated as potentially untrusted. Do not execute 
 
 ## Status
 
-**Prototype, running on one host (P70) for benchmarks only.** Nothing here serves
-production CI yet: OmniLink's production runner is separate and was not changed.
+**Prototype, running on one host (P70) for benchmarks only; no high availability.** Nothing
+here serves production CI yet: OmniLink's production runner is separate and was not changed.
 
 **Implemented** (`controller/`):
 
@@ -42,6 +42,10 @@ production CI yet: OmniLink's production runner is separate and was not changed.
 - Host setup: users, resource caps, and outbound rules that allow public hosts only, for
   both worker uids.
 - MicroVM image build, launcher, and probes.
+- A Rust polling controller in qualification (`controller/rust/`): systemd service, complete
+  GitHub snapshots, worker ownership, starting-worker accounting, timeout cleanup, and fake-API
+  tests. It launches workers through the existing Bash command and is not installed or enabled
+  by the host setup script.
 
 **Tested on P70** (see [the Phase 1 log](docs/phase-1-log.md),
 [Phase 1E](docs/phase-1e-firecracker.md) and [benchmarks](docs/benchmarks/)): 14 real
@@ -58,7 +62,38 @@ containers for trusted CI, microVMs for untrusted or higher-risk work.
 - Moving OmniLink's production CI onto RunnerPool needs the owner's approval.
 - Cancellation, host restarts mid-job and resource exhaustion are not yet systematically
   tested.
-- One host only; the controller is a shell script with no high availability.
+
+## Rust controller (qualification)
+
+The Rust controller is an alternative to the Bash `autoscale` loop, not a replacement for the
+worker launchers. It polls GitHub and systemd, counts active starting workers as available
+supply, and changes state only after a complete API and local-worker snapshot. It launches
+service-owned workers with names `rp-w-rust-*` and `rp-v-rust-*`; manual workers still count
+toward capacity but are not cleaned up by this controller. It holds the existing autoscaler
+locks so it cannot run alongside the Bash autoscaler for either pool.
+
+Build and check it on Linux:
+
+```sh
+cd controller/rust
+cargo test
+cargo build --release
+sudo install -m 0755 target/release/runnerpool-controller /usr/local/sbin/runnerpool-controller
+sudo install -m 0644 ../runnerpool-controller.service /etc/systemd/system/runnerpool-controller.service
+sudo systemctl daemon-reload
+```
+
+Before enabling it, stop any manually running `runnerpool autoscale` process. The service uses
+the existing `/etc/runnerpool/runnerpool.conf` and root-only
+`/etc/runnerpool/github.token`; it does not change workflows, labels, production runner
+registrations, or routing. It handles both configured labels. Optional controller settings
+are `CONTROLLER_POLL_INTERVAL_S` (10), `CONTROLLER_ONLINE_TIMEOUT_S` (180),
+`CONTROLLER_IDLE_TIMEOUT_S` (300), and `CONTROLLER_MAX_JOB_S` (0, unlimited). A non-zero
+maximum job time stops the associated service-owned worker when the job exceeds it.
+Use `runnerpool-controller --list-workers` for a read-only check of local worker units and
+their monotonic ages before running qualification passes.
+
+For the design decision and MultiRunner comparison, see [ADR 0002](docs/adr/0002-rust-controller.md).
 
 `tests/check.sh` runs shell syntax checks, ShellCheck and the security invariants (egress
 coverage for every worker uid, among others); CI runs it on every push.
