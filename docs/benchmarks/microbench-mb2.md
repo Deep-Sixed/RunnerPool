@@ -100,8 +100,8 @@ where the VM stayed at about 4.4 GB with the balloon off.
   write barely moved (5.41 → 5.22 s), because the cost is first-touch guest memory, not
   fsync. Sync-heavy small-file work was 27 % faster, but process start-up was 7 % slower.
   Off by default (`VM_NOSYNC=0`).
-- **Fewer page faults.** Huge pages for guest memory (Firecracker's `huge_pages`), if WSL
-  allows them, would cut the first-touch cost. mb4 showed this is also the main cost
-  behind the slow "fsync" writes. P70's kernel has transparent huge pages in `madvise`
-  mode, which Firecracker's `Transparent` setting uses.
+- ~~Fewer page faults.~~ Measured 2026-12-19 in [mb5-thp](microbench-mb5-thp.md)
+  (Firecracker's `Transparent` huge pages). Only part of guest memory got huge pages;
+  the 1 GiB write was 23 % faster but touching new memory 14 % slower, and the rest
+  unchanged. Off by default (`VM_HUGEPAGES=None`).
 - **One idle round.** Repeat once production CI is quiet, for absolute numbers.

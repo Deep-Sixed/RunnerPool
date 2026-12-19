@@ -54,6 +54,8 @@ Seconds, lower is better: median of six runs, with the range in brackets.
 
 ## Next lever: huge pages
 
+Tried next, in [mb5-thp](microbench-mb5-thp.md): no net gain.
+
 The common cost behind the slow writes, the 2 GB memory test and process start-up is
 first-touch memory under nested virtualization. Firecracker 1.18 can back guest memory
 with huge pages (`huge_pages` in the machine config;

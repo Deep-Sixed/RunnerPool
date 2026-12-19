@@ -154,8 +154,10 @@ open, is limited to that one registration.
   work by 27 % but slowed process start-up by 7 %, so it stays off until a real job
   shows the net effect.
 - **First-touch memory cost:** the common cause behind slow writes, memory and process
-  start-up in the microVM. Next: Firecracker's `Transparent` huge pages, which P70's
-  kernel supports (`madvise` mode), measured on the micro-benchmark and then a real job.
+  start-up in the microVM. Firecracker's `Transparent` huge pages
+  ([mb5-thp](../benchmarks/microbench-mb5-thp.md), 2026-12-19) did not help: the 1 GiB
+  write was 23 % faster, but touching new memory was 14 % slower and everything else was
+  unchanged, so `VM_HUGEPAGES` stays `None` and no real job was run with it.
 - **MicroVM memory gap:** about 1.1 GB above a container at peak; the cache trim
   (`VM_TRIM_MB`) stays opt-in until its run-time cost is measured with production idle.
 - **Fully idle benchmark:** repeat the three-round micro-benchmark with production idle
