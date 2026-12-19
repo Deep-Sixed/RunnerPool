@@ -112,8 +112,9 @@ follow-up.
   worker is destroyed. See [ADR 0001](../adr/0001-worker-isolation-backend.md).
 - For **trusted jobs** (OmniLink's own branches), containers are the better fit on P70.
 - For **untrusted public pull requests**, only the microVM is a candidate. It is not yet
-  validated for that use: see the open items in
-  [ADR 0001](../adr/0001-worker-isolation-backend.md).
+  validated for that use: [ADR 0001](../adr/0001-worker-isolation-backend.md)
+  (accepted 2026-12-19) names it as the backend for untrusted work, but untrusted pull
+  requests stay on GitHub-hosted runners until the owner decides to move them.
 
 ## Follow-up: vm2-balloon, the same job with the balloon on (2026-12-17)
 

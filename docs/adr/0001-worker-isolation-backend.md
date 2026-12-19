@@ -1,7 +1,7 @@
 # ADR 0001: Worker isolation backend on P70
 
-**Status:** Proposed, 2026-12-17. One measurement is still open (one real job in a
-microVM against a container; see *Open*). The owner decides.
+**Status:** Accepted by the owner, 2026-12-19 (proposed 2026-12-17). The items that
+blocked acceptance are done; what remains is tuning, listed under *Follow-ups*.
 
 ## Context
 
@@ -41,7 +41,7 @@ per-VM scratch disk as the upper layer of an overlay, and the image stays read-o
 
 | | A. Container | B. MicroVM |
 |---|---|---|
-| Real OmniLink jobs run | 14 on 14 single-use runners (w1–w4, ct1-single), all succeeded | **1** (vm1-single), succeeded, all steps |
+| Real OmniLink jobs run | 14 on 14 single-use runners (w1–w4, ct1-single), all succeeded | **4** on 4 single-use VMs (vm1-single, vm2-balloon, vm3-trim, vm4-4gib), all succeeded, all steps |
 | Same job, back to back (`test (3.12)`, [comparison](../benchmarks/vm-vs-container-single.md)) | **2,091 s**; `pytest` 1,934 s | **2,541 s (+22 %)**; `pytest` 2,361 s |
 | Worker memory on that job, mean / peak | 2.5 / 3.2 GB (pool cgroup) | 4.3 / 5.2 GB at 5 GiB; 3.7 / 4.3 GB at 4 GiB, the new default (VM cgroup; the guest fills its memory with page cache) |
 | Provision (registration request → online on GitHub) | 4.9–9.8 s (7.1 s in ct1-single) | 17.2–18.2 s (includes formatting the scratch disk) |
@@ -65,18 +65,19 @@ per-VM scratch disk as the upper layer of an overlay, and the image stays read-o
 
 Jobs run 16–29 % slower when sharing the machine.
 
-## Decision (proposed)
+## Decision
 
 1. **Trusted workloads** (the owner's own repositories' branches, including OmniLink CI):
-   use **rootless container workers (A)** as the default. They are proven on 13 real
+   use **rootless container workers (A)** as the default. They are proven on 14 real
    jobs, start fastest, and are simplest to operate. Concurrency: **2 (at most 3) while the separate production
    runner shares P70**, since 4 pushed a production job past its 45-minute timeout; **3 (at
    most 4) once production is a RunnerPool bank**.
 2. **Untrusted or higher-risk workloads** (public pull requests, if ever allowed;
    coding agents running generated code): use **microVM workers (B)**, which have a
-   separate kernel and run under the jailer. Only once B has passed one real job and the
-   comparison (both done; see the evidence above) **and** the items under Open below. Until then, untrusted public pull requests stay on GitHub-hosted
-   runners, as the owner required.
+   separate kernel and run under the jailer. B has passed four real jobs and the
+   comparison (see the evidence above). Untrusted public pull requests still stay on
+   GitHub-hosted runners until the owner explicitly decides to move them; accepting this
+   ADR does not change that.
 3. **Keep the interface backend-neutral:** one label per bank (`runnerpool-exp`,
    `runnerpool-vm`), `autoscale … container|vm`, and the same events, report and residue
    checks for both. More backends can be added later.
@@ -113,17 +114,19 @@ open, is limited to that one registration.
   drain problem from Phase 1A: an ephemeral runner finishes its job and is simply not
   replaced.
 - **MicroVM cost:** heavier to run on this laptop because of nested KVM, a 1.7 GB image
-  and slower provisioning. Measured on one real job: 22 % longer and about 3 GB more
-  host memory than a container. That is acceptable where isolation matters more than seconds.
+  and slower provisioning. Measured on real jobs: about 22 % longer than a container
+  (2,465–2,541 s against 2,091 s, single runs), and at the 4 GiB default about 1.1 GB more
+  host memory at peak (4.34 GB against 3.21 GB). That is acceptable where isolation
+  matters more than seconds.
 - **Heat:** with 3 or more workers P70 runs at 90–93 °C. Limits on concurrency and the
   battery/thermal policy remain owner decisions.
 
-## Open (before this ADR can be Accepted)
+## Resolved before acceptance
 
 - ~~One real OmniLink job in a microVM against the same job in a container.~~ Done
   2026-12-17. Both succeeded; the microVM took 22 % longer and about 3 GB more host
   memory. See [vm-vs-container-single](../benchmarks/vm-vs-container-single.md).
-- **MicroVM memory:** the balloon with free page reporting is on by default. It returns
+- ~~MicroVM memory.~~ Resolved 2026-12-17: the balloon with free page reporting is on by default. It returns
   1.3–3.3 GB in synthetic tests, but nothing during a real job: the VM filled its 5 GiB
   with page cache and stayed there (vm2-balloon). The opt-in cache trim
   (`VM_TRIM_MB=1024`) cut the real job's peak to 4.05 GB (vm3-trim); its run-time cost
@@ -137,4 +140,16 @@ open, is limited to that one registration.
   ([microbench-mb2](../benchmarks/microbench-mb2.md)). CPU work runs at the same speed
   in all three. The microVM is slower at first-touch memory (about 3×), at starting
   processes (about 1.5×) and at fsync-heavy writes (4–7×), which explains the 22 % on
-  the real job. Follow-up: the async block engine and huge pages.
+  the real job.
+
+## Follow-ups (do not block this decision)
+
+- **Disk-write cost:** Firecracker's async (io_uring) block engine gave no clear gain
+  (1 GiB fsync write 6.21 s against 7.76 s, overlapping ranges; small files unchanged), so
+  the default engine stays. Untested: a fully pre-allocated scratch disk, and letting
+  the test suite's throwaway files skip fsync.
+- **First-touch memory cost:** check whether huge pages for guest memory work under WSL.
+- **MicroVM memory gap:** about 1.1 GB above a container at peak; the cache trim
+  (`VM_TRIM_MB`) stays opt-in until its run-time cost is measured with production idle.
+- **Fully idle benchmark:** repeat the three-round micro-benchmark with production idle
+  for clean final numbers.
