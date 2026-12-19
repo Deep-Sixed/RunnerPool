@@ -219,6 +219,54 @@ async fn api_error_prevents_all_mutations_for_that_pass() {
 }
 
 #[tokio::test]
+async fn controller_recovers_on_next_pass_after_api_failure() {
+    let gh = FakeGitHub::default();
+    gh.fail(&Kind::Container);
+    let rt = FakeRuntime::default();
+    let mut c = Controller::new(config(), gh, rt);
+    assert!(c.reconcile(Kind::Container, Utc::now()).await.is_err());
+    assert!(c.runtime.spawned.lock().unwrap().is_empty());
+
+    c.github.set(
+        &Kind::Container,
+        Snapshot {
+            runners: vec![],
+            jobs: vec![queued(&["runnerpool-exp"])],
+        },
+    );
+    let report = c.reconcile(Kind::Container, Utc::now()).await.unwrap();
+    assert_eq!(report.spawned, 1);
+    assert_eq!(
+        *c.runtime.spawned.lock().unwrap(),
+        vec![("rp-w-".into(), 1)]
+    );
+}
+
+#[tokio::test]
+async fn queued_demand_never_exceeds_hard_worker_cap() {
+    let gh = FakeGitHub::default();
+    gh.set(
+        &Kind::Container,
+        Snapshot {
+            runners: vec![],
+            jobs: (0..5).map(|_| queued(&["runnerpool-exp"])).collect(),
+        },
+    );
+    let rt = FakeRuntime::default();
+    let mut cfg = config();
+    cfg.max = 2;
+    let mut c = Controller::new(cfg, gh, rt);
+    let report = c.reconcile(Kind::Container, Utc::now()).await.unwrap();
+    assert_eq!(report.queued, 5);
+    assert_eq!(report.active, 0);
+    assert_eq!(report.spawned, 2);
+    assert_eq!(
+        *c.runtime.spawned.lock().unwrap(),
+        vec![("rp-w-".into(), 2)]
+    );
+}
+
+#[tokio::test]
 async fn only_controller_owned_orphans_are_deleted() {
     let gh = FakeGitHub::default();
     gh.set(
