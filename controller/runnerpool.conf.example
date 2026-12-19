@@ -11,4 +11,5 @@ MAX=4
 #VM_SCRATCH=20
 #VM_SCRATCH_ALLOC=sparse   # microVM scratch image: sparse | falloc | zero
 #VM_NOSYNC=0               # 1: fsync is a no-op inside microVM workers
+#VM_HUGEPAGES=None         # Transparent: back microVM memory with transparent huge pages
 #VM_TRIM_MB=0      # guest drops clean page cache above this many MiB (0 = off)

@@ -22,7 +22,8 @@
 #                               /var/log/runnerpool/microbench-TAG.log (run on an idle P70).
 #                               MB_KINDS overrides the backends, e.g. "vm-sparse vm-falloc
 #                               vm-zero" compares microVM scratch-disk allocation modes and
-#                               "vm vm-nosync" compares fsync on and off in the guest
+#                               "vm vm-nosync" compares fsync on and off in the guest,
+#                               "vm vm-thp" 4 KiB pages against transparent huge pages
 #   runnerpool report TAG RUN_ID
 #                               job queue/duration (Actions API), metric peaks, worker
 #                               lifecycle (provisioning, exits, cleanup) and a residue check
@@ -47,6 +48,9 @@ CONF=/etc/runnerpool/runnerpool.conf
 # VM_NOSYNC=1: fsync and friends are no-ops inside microVM workers (the scratch disk is
 # thrown away after each job); see runnerpool-fc-runner. Default 0.
 : "${VM_NOSYNC:=0}"
+# VM_HUGEPAGES: how microVM guest memory is backed (None|Transparent|2M); see
+# runnerpool-fc-runner. Default None.
+: "${VM_HUGEPAGES:=None}"
 U=rp-worker; UID_=2002
 IMAGE=${IMAGE:-localhost/gh-runner-omnilink:2.339.0}
 TOKEN_FILE=/etc/runnerpool/github.token
@@ -137,9 +141,9 @@ spawn_vm_one() { # a single-use microVM worker (Phase 1E); label defaults to LAB
   # stops the VM and removes the secret, jail and namespace without its helpers being killed.
   systemd-run --quiet --unit="$name" --slice=runnerpool.slice -p TimeoutStopSec=30 -p KillMode=mixed \
     --setenv=RP_JIT_FILE="/run/runnerpool/$name.jit" --setenv=RP_VM_TRIM_MB="$VM_TRIM_MB" \
-    --setenv=RP_VM_SCRATCH_ALLOC="$VM_SCRATCH_ALLOC" --setenv=RP_VM_NOSYNC="$VM_NOSYNC" \
+    --setenv=RP_VM_SCRATCH_ALLOC="$VM_SCRATCH_ALLOC" --setenv=RP_VM_NOSYNC="$VM_NOSYNC" --setenv=RP_VM_HUGEPAGES="$VM_HUGEPAGES" \
     /usr/local/sbin/runnerpool-fc-runner jit "$VM_VCPU" "$VM_MEM" "$VM_SCRATCH"
-  ev "spawned-vm $name label=$label vcpu=$VM_VCPU mem=${VM_MEM}MiB scratch=${VM_SCRATCH}GiB trim_mb=$VM_TRIM_MB alloc=$VM_SCRATCH_ALLOC nosync=$VM_NOSYNC"
+  ev "spawned-vm $name label=$label vcpu=$VM_VCPU mem=${VM_MEM}MiB scratch=${VM_SCRATCH}GiB trim_mb=$VM_TRIM_MB alloc=$VM_SCRATCH_ALLOC nosync=$VM_NOSYNC hugepages=$VM_HUGEPAGES"
   systemd-run --quiet --unit="rp-await-$name" --collect /usr/local/sbin/runnerpool _await "$name" "$t0"
   echo "started $name"
 }
@@ -375,10 +379,11 @@ case "${1:-}" in
               podman run --rm --name rp-microbench "${OPTS[@]}" -v $B:/usr/local/bin/rp-bench:ro "$IMAGE" \
               /bin/sh /usr/local/bin/rp-bench /runner/_work/rp-bench 2>&1 | grep -v level=warning >> "$out" || echo "RP-BENCH-FAILED" >> "$out" ;;
           # Same size as a microVM worker. vm-sparse|vm-falloc|vm-zero set the scratch
-          # allocation; vm-nosync turns guest fsync off. Otherwise the configured values.
-          vm|vm-*) a=$VM_SCRATCH_ALLOC; ns=$VM_NOSYNC
-              case $k in vm-sparse|vm-falloc|vm-zero) a=${k#vm-} ;; vm-nosync) ns=1 ;; esac
-              RP_VM_SCRATCH_ALLOC=$a RP_VM_NOSYNC=$ns /usr/local/sbin/runnerpool-fc-runner bench "$VM_VCPU" "$VM_MEM" "$VM_SCRATCH" 2>&1 |
+          # allocation; vm-nosync turns guest fsync off; vm-thp uses transparent huge pages.
+          # Otherwise the configured values.
+          vm|vm-*) a=$VM_SCRATCH_ALLOC; ns=$VM_NOSYNC; hp=$VM_HUGEPAGES
+              case $k in vm-sparse|vm-falloc|vm-zero) a=${k#vm-} ;; vm-nosync) ns=1 ;; vm-thp) hp=Transparent ;; esac
+              RP_VM_SCRATCH_ALLOC=$a RP_VM_NOSYNC=$ns RP_VM_HUGEPAGES=$hp /usr/local/sbin/runnerpool-fc-runner bench "$VM_VCPU" "$VM_MEM" "$VM_SCRATCH" 2>&1 |
               grep -E 'RP-BENCH|memcheck|start mode|scratch-alloc|vm exited|cleanup' | sed -E 's/^[^ ]+ rpvm-run-[0-9]+-[0-9]+ //' >> "$out" || true ;;
         esac
         echo "== end prod=$(prod) $(date -u +%FT%TZ)" >> "$out"

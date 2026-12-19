@@ -10,6 +10,11 @@
 # RP_VM_NOSYNC=1 makes fsync and friends no-ops for the runner and its jobs (libeatmydata,
 # preloaded in the guest; see build-runner-image.sh). The scratch disk is thrown away after
 # the job, so nothing is lost. Default 0, off.
+# RP_VM_HUGEPAGES picks how guest memory is backed on the host (Firecracker's huge_pages):
+#   None (default) 4 KiB pages; Transparent asks for transparent huge pages with
+#   madvise(MADV_HUGEPAGE), no reserved pool needed; 2M uses hugetlbfs and needs a pool of
+#   2 MiB pages reserved up front (vm.nr_hugepages), or Firecracker can die with SIGBUS.
+# The memcheck events record how much of the VM's memory is in huge pages (anon_huge_mb).
 # RP_VM_IO=Async uses io_uring for the scratch disk (Firecracker's default engine is Sync).
 # RP_VM_SCRATCH_ALLOC picks how the scratch image file is allocated on the host:
 #   sparse (default) truncate: blocks are allocated on first write, inside the job
@@ -118,6 +123,8 @@ ev "$ID scratch-alloc $ALLOC ${SCR}GiB in $(( ( $(date +%s%N) - a0 ) / 1000000 )
 # Firecracker then releases on the host. deflate_on_oom keeps the guest safe if it is inflated.
 BALLOON=; [ "${RP_VM_BALLOON:-1}" = 1 ] && BALLOON=',
   "balloon": { "amount_mib": 0, "deflate_on_oom": true, "stats_polling_interval_s": 0, "free_page_reporting": true }'
+HP=${RP_VM_HUGEPAGES:-None}
+case $HP in None|Transparent|2M) ;; *) ev "$ID bad RP_VM_HUGEPAGES=$HP (None|Transparent|2M)"; exit 2 ;; esac
 cat > "$R/vm.json" <<EOF
 { "boot-source": { "kernel_image_path": "/vmlinux",
     "boot_args": "console=ttyS0 reboot=k panic=1 pci=off ro init=/sbin/rp-runner-init rp.trim_mb=${RP_VM_TRIM_MB:-0} rp.nosync=${RP_VM_NOSYNC:-0} ip=172.30.0.2::172.30.0.1:255.255.255.252::eth0:off" },
@@ -127,7 +134,7 @@ cat > "$R/vm.json" <<EOF
     { "drive_id": "scratch", "path_on_host": "/scratch.ext4", "is_root_device": false, "is_read_only": false,
       "io_engine": "${RP_VM_IO:-Sync}" } ],
   "network-interfaces": [ { "iface_id": "eth0", "guest_mac": "06:00:AC:1E:00:02", "host_dev_name": "fc0" } ],
-  "machine-config": { "vcpu_count": $VCPU, "mem_size_mib": $MEM }$BALLOON }
+  "machine-config": { "vcpu_count": $VCPU, "mem_size_mib": $MEM, "huge_pages": "$HP" }$BALLOON }
 EOF
 chown -R 2003:2003 "$R"
 mkdir -p /sys/fs/cgroup/runnerpool-vm
@@ -135,7 +142,7 @@ echo "+cpu +memory +pids" > /sys/fs/cgroup/runnerpool-vm/cgroup.subtree_control 
 # Aggregate cap for all microVMs, the same as the container pool's (user@2002): 6 CPUs, 12 GiB.
 echo "${RP_VM_POOL_CPU:-600000} 100000" > /sys/fs/cgroup/runnerpool-vm/cpu.max
 echo "${RP_VM_POOL_MEM:-12G}" > /sys/fs/cgroup/runnerpool-vm/memory.max
-ev "$ID start mode=$MODE vcpu=$VCPU mem=${MEM}MiB scratch=${SCR}GiB balloon=${RP_VM_BALLOON:-1} trim_mb=${RP_VM_TRIM_MB:-0} io=${RP_VM_IO:-Sync} alloc=$ALLOC nosync=${RP_VM_NOSYNC:-0}"
+ev "$ID start mode=$MODE vcpu=$VCPU mem=${MEM}MiB scratch=${SCR}GiB balloon=${RP_VM_BALLOON:-1} trim_mb=${RP_VM_TRIM_MB:-0} io=${RP_VM_IO:-Sync} alloc=$ALLOC nosync=${RP_VM_NOSYNC:-0} hugepages=$HP"
 s=$(date +%s%N)
 # With --new-pid-ns the jailer forks Firecracker into a new PID namespace and writes its host
 # PID to firecracker.pid in the jail; the serial console goes to serial.log.
@@ -161,7 +168,7 @@ for _ in $(seq 7200); do
   # Host-side memory of the VM at each RP-MEMCHECK marker the guest prints (bench mode).
   n=$(grep -ac '^RP-MEMCHECK' "$R/serial.log" 2>/dev/null) || n=0
   while [ "$n" -gt "${MC:-0}" ]; do MC=$(( ${MC:-0} + 1 ))
-    ev "$ID memcheck $(grep -a '^RP-MEMCHECK' "$R/serial.log" | sed -n "${MC}p" | tr -d '\r' | cut -d' ' -f2-) host_mem_mb=$(( $(cat "$CG/memory.current" 2>/dev/null || echo 0) / 1048576 ))"
+    ev "$ID memcheck $(grep -a '^RP-MEMCHECK' "$R/serial.log" | sed -n "${MC}p" | tr -d '\r' | cut -d' ' -f2-) host_mem_mb=$(( $(cat "$CG/memory.current" 2>/dev/null || echo 0) / 1048576 )) anon_huge_mb=$(awk '/^AnonHugePages/{print int($2/1024)}' "/proc/$FCPID/smaps_rollup" 2>/dev/null)"
   done
   sleep 0.5 & wait $!
 done
