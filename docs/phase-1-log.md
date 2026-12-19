@@ -215,3 +215,11 @@ The reasoning is in [w4-saturation](benchmarks/w4-saturation.md).
   about 3 GB more host memory. See
   [vm-vs-container-single](benchmarks/vm-vs-container-single.md) and
   [ADR 0001](adr/0001-worker-isolation-backend.md).
+
+**Decision, 2026-12-19:** the owner accepted
+[ADR 0001](adr/0001-worker-isolation-backend.md). Containers for trusted CI; Firecracker
+microVMs for untrusted pull requests and QuorumGit's disposable agents once validated;
+4 GiB microVMs, at most 2 at once, the balloon on and the cache trim optional. Untrusted
+pull requests stay on GitHub-hosted runners until isolation and lifecycle validation
+passes. Production routing and the existing runners are unchanged. The remaining
+validation is listed in the ADR under *Follow-up validation*.
