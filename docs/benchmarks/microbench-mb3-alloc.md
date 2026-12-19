@@ -56,10 +56,16 @@ The fsync write per run, in run order:
 - **Zero-filling is expensive.** Writing out 20 GiB adds 16–25 s to every VM's start,
   about doubling the provisioning time (16–21 s today), and writes 20 GiB to the laptop's
   SSD per job. `falloc` is free to prepare but gains nothing either.
-- **So the flush cost is below the host's ext4.** Allocating blocks on the WSL ext4
-  filesystem was not the expensive part; each flush still has to go through the Windows
-  VHDX to the SSD. That matches the async engine result (no gain from changing how
-  Firecracker queues requests).
+- **So the cost is not on the host's disk at all.** Allocating blocks on the WSL ext4
+  filesystem was not the expensive part. Correction (2026-12-19): an earlier version of
+  this page said each flush goes down through the Windows VHDX to the SSD. It does not.
+  RunnerPool's drives use Firecracker's default cache type, `Unsafe`, which does not
+  offer the guest a flush command at all
+  ([Firecracker docs](https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/docs/api_requests/block-caching.md)),
+  so a guest fsync ends in the host's page cache. What the guest waits for is its own
+  writeback: every request goes through virtio-blk and an exit to Firecracker, and under
+  nested virtualization (KVM inside the WSL 2 Hyper-V VM) each exit is expensive. That
+  also fits the async engine result.
 - **Sparse stays the default.** The option stays in the launcher, off by default, for
   hosts where it might matter (for example a raw block device or a filesystem with
   costly allocation).

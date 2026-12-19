@@ -314,6 +314,8 @@ cgroups and `rp-v-*` registrations for leftovers.
    default (details in the same document). A pre-allocated scratch image
    (`RP_VM_SCRATCH_ALLOC=falloc|zero`) gave no gain either, and zero-filling costs
    16–25 s per VM: see [microbench-mb3-alloc](benchmarks/microbench-mb3-alloc.md).
+   Skipping fsync in the guest (`VM_NOSYNC=1`) did not change the 1 GiB write either: its
+   cost is first-touch guest memory. See [microbench-mb4-nosync](benchmarks/microbench-mb4-nosync.md).
 2. ~~A real job with the balloon on.~~ Done: no memory saving during the job (above).
    The cache trim (vm3-trim) cut the peak by 1.2 GB to 4.05 GB. A 4 GiB VM (vm4-4gib)
    held 4.34 GB at peak with no loss of speed and is now the default.

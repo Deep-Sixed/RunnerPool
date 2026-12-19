@@ -82,17 +82,26 @@ where the VM stayed at about 4.4 GB with the balloon off.
 
   **No meaningful gain.** The median fsync write is 20 % lower, but the ranges overlap,
   and small-file work is unchanged. So the cost is not in how Firecracker queues
-  requests. It is in the path beneath: virtio-blk, then a sparse ext4 image file on the
-  WSL ext4 filesystem, then the Windows VHDX, where each flush has to go all the way
-  down. Sync stays the default. Options that would attack the path rather than the
+  requests. Sync stays the default. (Corrected 2026-12-19: this said the cost was each
+  flush going down through the WSL filesystem and the Windows VHDX. RunnerPool's drives
+  use Firecracker's default `Unsafe` cache type, which offers the guest no flush command,
+  so guest fsyncs end in the host's page cache. The cost is the guest waiting for its
+  writes to pass through virtio-blk and Firecracker, with expensive exits under nested
+  virtualization; see [mb3-alloc](microbench-mb3-alloc.md).) Options that would attack the path rather than the
   engine: a scratch image on a pre-allocated (non-sparse) file, or guest writes that skip
   fsync for throwaway data (for example `eatmydata` for the test suite's temporary
   databases).
 - ~~Pre-allocated scratch disk.~~ Measured 2026-12-19 in
   [mb3-alloc](microbench-mb3-alloc.md): no gain. With production idle, sparse, fallocated
   and zero-filled images all wrote 1 GiB with fsync in about 5.2–5.8 s, and zero-filling
-  added 16–25 s to each VM's start. Sparse stays the default. Skipping fsync for
-  throwaway data is still unmeasured.
+  added 16–25 s to each VM's start. Sparse stays the default.
+- ~~Skip fsync for throwaway data.~~ Measured 2026-12-19 in
+  [mb4-nosync](microbench-mb4-nosync.md) (libeatmydata preloaded in the guest). The 1 GiB
+  write barely moved (5.41 → 5.22 s), because the cost is first-touch guest memory, not
+  fsync. Sync-heavy small-file work was 27 % faster, but process start-up was 7 % slower.
+  Off by default (`VM_NOSYNC=0`).
 - **Fewer page faults.** Huge pages for guest memory (Firecracker's `huge_pages`), if WSL
-  allows them, would cut the first-touch cost.
+  allows them, would cut the first-touch cost. mb4 showed this is also the main cost
+  behind the slow "fsync" writes. P70's kernel has transparent huge pages in `madvise`
+  mode, which Firecracker's `Transparent` setting uses.
 - **One idle round.** Repeat once production CI is quiet, for absolute numbers.

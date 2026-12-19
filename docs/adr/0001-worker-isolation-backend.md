@@ -148,8 +148,14 @@ open, is limited to that one registration.
   (1 GiB fsync write 6.21 s against 7.76 s, overlapping ranges; small files unchanged), so
   the default engine stays. A pre-allocated scratch disk (fallocated or zero-filled) gave
   no gain either ([mb3-alloc](../benchmarks/microbench-mb3-alloc.md), 2026-12-19), so the
-  image stays sparse. Untested: letting the test suite's throwaway files skip fsync.
-- **First-touch memory cost:** check whether huge pages for guest memory work under WSL.
+  image stays sparse. Skipping fsync in the guest (`VM_NOSYNC=1`,
+  [mb4-nosync](../benchmarks/microbench-mb4-nosync.md)) left the 1 GiB write where it was:
+  the cost is first-touch guest memory, not the disk. It sped up sync-heavy small-file
+  work by 27 % but slowed process start-up by 7 %, so it stays off until a real job
+  shows the net effect.
+- **First-touch memory cost:** the common cause behind slow writes, memory and process
+  start-up in the microVM. Next: Firecracker's `Transparent` huge pages, which P70's
+  kernel supports (`madvise` mode), measured on the micro-benchmark and then a real job.
 - **MicroVM memory gap:** about 1.1 GB above a container at peak; the cache trim
   (`VM_TRIM_MB`) stays opt-in until its run-time cost is measured with production idle.
 - **Fully idle benchmark:** repeat the three-round micro-benchmark with production idle
