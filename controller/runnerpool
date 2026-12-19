@@ -40,6 +40,8 @@ CONF=/etc/runnerpool/runnerpool.conf
 : "${REPO:?set REPO=owner/name in $CONF}"; : "${LABEL:=runnerpool-exp}"; : "${MAX:=4}"
 # MicroVM workers (Phase 1E): their own label, so container benchmarks never hand jobs to VMs.
 : "${LABEL_VM:=runnerpool-vm}"; : "${VM_MAX:=2}"; : "${VM_VCPU:=3}"; : "${VM_MEM:=4096}"; : "${VM_SCRATCH:=20}"
+: "${RUNNERPOOL_OWNER:=}"
+case "$RUNNERPOOL_OWNER" in *[!A-Za-z0-9_-]*) echo "bad RUNNERPOOL_OWNER" >&2; exit 2;; esac
 # VM_TRIM_MB: guest drops clean page cache above this many MiB (0 = off); see runnerpool-fc-runner.
 : "${VM_TRIM_MB:=0}"
 # VM_SCRATCH_ALLOC: how the microVM scratch image is allocated (sparse|falloc|zero); see
@@ -100,7 +102,7 @@ with_spawn_lock() {
 vm_running() { systemctl list-units --plain --no-legend 'rp-v-*.service' | awk '$3=="active"' | wc -l; }
 
 spawn_one() {
-  local name="rp-w-$(date +%H%M%S)-$RANDOM" t0; t0=$(date +%s.%N)
+  local name="rp-w-${RUNNERPOOL_OWNER:+$RUNNERPOOL_OWNER-}$(date +%H%M%S)-$RANDOM" t0; t0=$(date +%s.%N)
   SPAWNED=$name
   local body; body=$(jq -nc --arg n "$name" --arg l "$LABEL" '{name:$n, runner_group_id:1, labels:[$l], work_folder:"_work"}')
   local jit; jit=$(gh POST /actions/runners/generate-jitconfig "$body" | jq -r .encoded_jit_config)
@@ -128,7 +130,7 @@ spawn_one() {
 }
 
 spawn_vm_one() { # a single-use microVM worker (Phase 1E); label defaults to LABEL_VM
-  local label=$1 name="rp-v-$(date +%H%M%S)-$RANDOM" t0; t0=$(date +%s.%N)
+  local label=$1 name="rp-v-${RUNNERPOOL_OWNER:+$RUNNERPOOL_OWNER-}$(date +%H%M%S)-$RANDOM" t0; t0=$(date +%s.%N)
   SPAWNED=$name
   local body; body=$(jq -nc --arg n "$name" --arg l "$label" '{name:$n, runner_group_id:1, labels:[$l], work_folder:"_work"}')
   local jit; jit=$(gh POST /actions/runners/generate-jitconfig "$body" | jq -r .encoded_jit_config)

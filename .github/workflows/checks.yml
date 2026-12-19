@@ -5,6 +5,19 @@ on:
 permissions:
   contents: read
 jobs:
+  rust-controller:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+      - name: Rust formatting
+        working-directory: controller/rust
+        run: cargo fmt --check
+      - name: Rust controller tests
+        working-directory: controller/rust
+        run: cargo test --locked
   static:
     runs-on: ubuntu-24.04
     steps:

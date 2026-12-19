@@ -13,3 +13,8 @@ MAX=4
 #VM_NOSYNC=0               # 1: fsync is a no-op inside microVM workers
 #VM_HUGEPAGES=None         # Transparent: back microVM memory with transparent huge pages
 #VM_TRIM_MB=0      # guest drops clean page cache above this many MiB (0 = off)
+# Rust controller settings (used by runnerpool-controller.service only)
+#CONTROLLER_POLL_INTERVAL_S=10
+#CONTROLLER_ONLINE_TIMEOUT_S=180
+#CONTROLLER_IDLE_TIMEOUT_S=300
+#CONTROLLER_MAX_JOB_S=0       # 0 = no job runtime limit
