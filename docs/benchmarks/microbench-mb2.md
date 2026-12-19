@@ -87,7 +87,12 @@ where the VM stayed at about 4.4 GB with the balloon off.
   down. Sync stays the default. Options that would attack the path rather than the
   engine: a scratch image on a pre-allocated (non-sparse) file, or guest writes that skip
   fsync for throwaway data (for example `eatmydata` for the test suite's temporary
-  databases). Both still have to be measured.
+  databases).
+- ~~Pre-allocated scratch disk.~~ Measured 2026-12-19 in
+  [mb3-alloc](microbench-mb3-alloc.md): no gain. With production idle, sparse, fallocated
+  and zero-filled images all wrote 1 GiB with fsync in about 5.2–5.8 s, and zero-filling
+  added 16–25 s to each VM's start. Sparse stays the default. Skipping fsync for
+  throwaway data is still unmeasured.
 - **Fewer page faults.** Huge pages for guest memory (Firecracker's `huge_pages`), if WSL
   allows them, would cut the first-touch cost.
 - **One idle round.** Repeat once production CI is quiet, for absolute numbers.
