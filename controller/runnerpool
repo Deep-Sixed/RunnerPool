@@ -18,7 +18,9 @@
 #   runnerpool microbench ROUNDS TAG
 #                               rp-bench on the WSL host, in a container worker and in a microVM
 #                               worker, alternating, ROUNDS times; results in
-#                               /var/log/runnerpool/microbench-TAG.log (run on an idle P70)
+#                               /var/log/runnerpool/microbench-TAG.log (run on an idle P70).
+#                               MB_KINDS overrides the backends, e.g. "vm-sparse vm-falloc
+#                               vm-zero" compares microVM scratch-disk allocation modes
 #   runnerpool report TAG RUN_ID
 #                               job queue/duration (Actions API), metric peaks, worker
 #                               lifecycle (provisioning, exits, cleanup) and a residue check
@@ -37,6 +39,9 @@ CONF=/etc/runnerpool/runnerpool.conf
 : "${LABEL_VM:=runnerpool-vm}"; : "${VM_MAX:=2}"; : "${VM_VCPU:=3}"; : "${VM_MEM:=4096}"; : "${VM_SCRATCH:=20}"
 # VM_TRIM_MB: guest drops clean page cache above this many MiB (0 = off); see runnerpool-fc-runner.
 : "${VM_TRIM_MB:=0}"
+# VM_SCRATCH_ALLOC: how the microVM scratch image is allocated (sparse|falloc|zero); see
+# runnerpool-fc-runner.
+: "${VM_SCRATCH_ALLOC:=sparse}"
 U=rp-worker; UID_=2002
 IMAGE=${IMAGE:-localhost/gh-runner-omnilink:2.339.0}
 TOKEN_FILE=/etc/runnerpool/github.token
@@ -99,8 +104,9 @@ spawn_vm_one() { # a single-use microVM worker (Phase 1E); label defaults to LAB
   # stops the VM and removes the secret, jail and namespace without its helpers being killed.
   systemd-run --quiet --unit="$name" --slice=runnerpool.slice -p TimeoutStopSec=30 -p KillMode=mixed \
     --setenv=RP_JIT_FILE="/run/runnerpool/$name.jit" --setenv=RP_VM_TRIM_MB="$VM_TRIM_MB" \
+    --setenv=RP_VM_SCRATCH_ALLOC="$VM_SCRATCH_ALLOC" \
     /usr/local/sbin/runnerpool-fc-runner jit "$VM_VCPU" "$VM_MEM" "$VM_SCRATCH"
-  ev "spawned-vm $name label=$label vcpu=$VM_VCPU mem=${VM_MEM}MiB scratch=${VM_SCRATCH}GiB trim_mb=$VM_TRIM_MB"
+  ev "spawned-vm $name label=$label vcpu=$VM_VCPU mem=${VM_MEM}MiB scratch=${VM_SCRATCH}GiB trim_mb=$VM_TRIM_MB alloc=$VM_SCRATCH_ALLOC"
   systemd-run --quiet --unit="rp-await-$name" --collect /usr/local/sbin/runnerpool _await "$name" "$t0"
   echo "started $name"
 }
@@ -275,6 +281,7 @@ case "${1:-}" in
   microbench) # microbench ROUNDS TAG — a transient unit, since a full set takes several minutes
     rounds=${2:-3}; tag=${3:?tag}; case "$tag$rounds" in *[!A-Za-z0-9._=-]*) echo "bad tag" >&2; exit 1;; esac
     systemd-run --quiet --unit="rp-microbench-$tag" --collect -p KillMode=mixed --setenv=MB_WAIT_S="${MB_WAIT_S:-3600}" \
+      --setenv=MB_KINDS="${MB_KINDS:-host container vm}" \
       /usr/local/sbin/runnerpool _microbench "$rounds" "$tag"
     echo "results: /var/log/runnerpool/microbench-$tag.log" ;;
   _microbench)
@@ -286,9 +293,9 @@ case "${1:-}" in
     # production runner they still share comparable conditions; prod= records which.
     wait_idle() { local n=$(( ${MB_WAIT_S:-3600} / 10 )); for _ in $(seq $n); do [ "$(prod)" = idle ] && return 0; sleep 10; done
                   [ "$(prod)" = idle ]; }
-    ev "microbench start $tag rounds=$rounds"
+    ev "microbench start $tag rounds=$rounds kinds=${MB_KINDS:-host container vm}"
     for r in $(seq "$rounds"); do
-      for k in host container vm; do
+      for k in ${MB_KINDS:-host container vm}; do
         wait_idle || echo "== production runner busy (waited up to ${MB_WAIT_S:-3600} s); running anyway" >> "$out"
         echo "== round $r $k prod=$(prod) $(date -u +%FT%TZ)" >> "$out"
         case $k in
@@ -298,9 +305,10 @@ case "${1:-}" in
               --setenv=XDG_RUNTIME_DIR=/run/user/$UID_ --setenv=HOME=/home/$U --working-directory=/home/$U \
               podman run --rm --name rp-microbench "${OPTS[@]}" -v $B:/usr/local/bin/rp-bench:ro "$IMAGE" \
               /bin/sh /usr/local/bin/rp-bench /runner/_work/rp-bench 2>&1 | grep -v level=warning >> "$out" || echo "RP-BENCH-FAILED" >> "$out" ;;
-          # Same size as a microVM worker.
-          vm) /usr/local/sbin/runnerpool-fc-runner bench "$VM_VCPU" "$VM_MEM" "$VM_SCRATCH" 2>&1 |
-              grep -E 'RP-BENCH|memcheck|start mode|vm exited|cleanup' | sed -E 's/^[^ ]+ rpvm-run-[0-9]+-[0-9]+ //' >> "$out" || true ;;
+          # Same size as a microVM worker; vm-MODE sets the scratch allocation (sparse|falloc|zero).
+          vm|vm-*) a=${k#vm}; a=${a#-}
+              RP_VM_SCRATCH_ALLOC=${a:-$VM_SCRATCH_ALLOC} /usr/local/sbin/runnerpool-fc-runner bench "$VM_VCPU" "$VM_MEM" "$VM_SCRATCH" 2>&1 |
+              grep -E 'RP-BENCH|memcheck|start mode|scratch-alloc|vm exited|cleanup' | sed -E 's/^[^ ]+ rpvm-run-[0-9]+-[0-9]+ //' >> "$out" || true ;;
         esac
         echo "== end prod=$(prod) $(date -u +%FT%TZ)" >> "$out"
       done
