@@ -52,6 +52,7 @@ async fn snapshot_reads_every_runner_page_and_queued_runs() {
         .mock("GET", "/repos/owner/repo/actions/runners")
         .match_query(page("1"))
         .match_header("authorization", "Bearer fake-token")
+        .match_header("user-agent", "runnerpool-controller/0.1.0")
         .with_status(200)
         .with_body(runners(100))
         .create_async()
@@ -60,6 +61,7 @@ async fn snapshot_reads_every_runner_page_and_queued_runs() {
         .mock("GET", "/repos/owner/repo/actions/runners")
         .match_query(page("2"))
         .match_header("authorization", "Bearer fake-token")
+        .match_header("user-agent", "runnerpool-controller/0.1.0")
         .with_status(200)
         .with_body(runners(2))
         .create_async()
@@ -71,6 +73,7 @@ async fn snapshot_reads_every_runner_page_and_queued_runs() {
                 Matcher::UrlEncoded("status".into(), status.into()),
                 page("1"),
             ]))
+            .match_header("user-agent", "runnerpool-controller/0.1.0")
             .with_status(200)
             .with_body(r#"{"total_count":0,"workflow_runs":[]}"#)
             .create_async()
@@ -94,6 +97,7 @@ async fn snapshot_returns_error_instead_of_using_partial_runner_pages() {
     let _r1 = server
         .mock("GET", "/repos/owner/repo/actions/runners")
         .match_query(page("1"))
+        .match_header("user-agent", "runnerpool-controller/0.1.0")
         .with_status(200)
         .with_body(runners(100))
         .create_async()
@@ -101,6 +105,7 @@ async fn snapshot_returns_error_instead_of_using_partial_runner_pages() {
     let _r2 = server
         .mock("GET", "/repos/owner/repo/actions/runners")
         .match_query(page("2"))
+        .match_header("user-agent", "runnerpool-controller/0.1.0")
         .with_status(502)
         .with_body("upstream error")
         .create_async()

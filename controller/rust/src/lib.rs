@@ -234,7 +234,10 @@ impl GitHub {
         if token.is_empty() {
             bail!("GitHub token file is empty");
         }
-        let client = Client::builder().timeout(Duration::from_secs(20)).build()?;
+        let client = Client::builder()
+            .user_agent(concat!("runnerpool-controller/", env!("CARGO_PKG_VERSION")))
+            .timeout(Duration::from_secs(20))
+            .build()?;
         Ok(Self {
             client,
             base: cfg.api_url.clone(),
