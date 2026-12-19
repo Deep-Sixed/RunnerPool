@@ -1,0 +1,123 @@
+#!/bin/bash
+# RunnerPool Phase 1E step 2: one microVM under the jailer, with outbound networking that
+# needs no host-wide forwarding.
+#
+#   rp-vm's own user+network namespace (owned by uid 2003)
+#     fc0 (tap, 172.30.0.1/30) <-> VM eth0 (172.30.0.2)      forwarding + NAT inside the netns only
+#     tap0 (slirp4netns, 10.0.2.100) --- slirp4netns process (runs as uid 2003 on the host)
+#   host: slirp4netns' sockets belong to uid 2003, so the RunnerPool egress table filters
+#   them like the container workers' (public hosts only).
+#
+# The jailer (root) chroots Firecracker, puts it in a new PID namespace and its own cgroup
+# (1 CPU, 640 MiB under runnerpool-vm), joins the netns above, then drops to uid/gid 2003.
+# The guest checks reachability of a public host and of addresses that must stay blocked
+# (the LAN gateway and this host's address, found at run time and passed on the kernel
+# command line, Tailscale's 100.100.100.100 and slirp's host gateway).
+# Log: /var/log/runnerpool/fc-probe.log
+set -uo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+FCDIR=/opt/runnerpool/firecracker/v1.18.0; IMG=/var/lib/runnerpool/vm/images
+JAIL=/srv/runnerpool-jail; ID=rpvm-net-$(date +%H%M%S)-$$; LOG=/var/log/runnerpool/fc-probe.log
+ev() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" "$*" | tee -a $LOG; }
+LAN_GW=$(ip -4 route show default | awk '{print $3; exit}')
+HOST_IP=$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')
+
+# Egress filter: extend the RunnerPool table to uid 2003 (idempotent).
+if ! grep -q '2002, 2003' /etc/runnerpool/egress.nft; then
+  sed -i 's/meta skuid 2002 /meta skuid { 2002, 2003 } /' /etc/runnerpool/egress.nft
+  sed -i 's/(uid 2002)/(uid 2002: container workers, uid 2003: microVM slirp4netns)/' /etc/runnerpool/egress.nft
+fi
+nft -f /etc/runnerpool/egress.nft
+
+# Network probe rootfs (once): static resolver and /sbin/rp-netinit.
+P=$IMG/rootfs-net.ext4
+if [ ! -f "$P" ]; then
+  cp --sparse=always "$IMG/rootfs-base.ext4" "$P.tmp"; M=$(mktemp -d); mount -o loop "$P.tmp" "$M"
+  rm -f "$M/etc/resolv.conf"; echo "nameserver 1.1.1.1" > "$M/etc/resolv.conf"
+  cat > "$M/sbin/rp-netinit" <<'EOF'
+#!/bin/bash
+mount -t proc proc /proc 2>/dev/null; mount -t sysfs sys /sys 2>/dev/null
+arg() { tr ' ' '\n' < /proc/cmdline | sed -n "s/^$1=//p"; }
+echo "RP-NET addr=$(ip -4 -br addr show eth0 2>/dev/null | tr -s ' ') route=$(ip route show default 2>/dev/null)"
+t() { if timeout 6 bash -c "exec 3<>/dev/tcp/$2/$3" 2>/dev/null; then r=reachable; else r=blocked; fi; echo "RP-NET $1 -> $r"; }
+u0=$(cut -d' ' -f1 /proc/uptime); ok=no
+for i in $(seq 30); do timeout 1 bash -c "exec 3<>/dev/tcp/1.1.1.1/443" 2>/dev/null && { ok=yes; break; }; sleep 0.5; done
+echo "RP-NET first public connect: $ok after $(awk -v a=$u0 -v b=$(cut -d' ' -f1 /proc/uptime) 'BEGIN{printf "%.2f", b-a}') s (guest uptime $(cut -d' ' -f1 /proc/uptime))"
+t "public 1.1.1.1:443 (should be reachable)" 1.1.1.1 443
+echo "RP-NET dns github.com -> $(getent hosts github.com | awk '{print $1}' | head -1)"
+t "github.com:443 (should be reachable)" github.com 443
+t "LAN gateway:80 (should be blocked)" "$(arg rp_lan)" 80
+t "Tailscale 100.100.100.100:80 (should be blocked)" 100.100.100.100 80
+t "slirp host gateway 10.0.2.2:22 (should be blocked)" 10.0.2.2 22
+t "this host's address:22 (should be blocked)" "$(arg rp_host)" 22
+echo "RP-DONE uptime_s=$(cut -d' ' -f1 /proc/uptime)"
+reboot -f
+EOF
+  chmod 755 "$M/sbin/rp-netinit"; umount "$M"; rmdir "$M"; mv "$P.tmp" "$P"; chown rp-vm:rp-vm "$P"
+fi
+
+# 1) rp-vm's user+net namespace with fc0, forwarding and NAT inside it. Its PID goes to a file.
+NSH=$(mktemp -p /run); chmod 644 "$NSH"; PIDF=/run/$ID.pid; install -o rp-vm -m 644 /dev/null "$PIDF"
+cat > "$NSH" <<EOF
+set -e
+ip link set lo up
+ip tuntap add fc0 mode tap user 0 && ip addr add 172.30.0.1/30 dev fc0 && ip link set fc0 up
+echo 1 > /proc/sys/net/ipv4/ip_forward
+nft -f - <<NFT
+table ip rpvm {
+  chain post {
+    type nat hook postrouting priority srcnat;
+    oifname "tap0" masquerade
+  }
+}
+NFT
+nft list table ip rpvm >/dev/null
+echo \$\$ > $PIDF
+echo ready
+exec sleep infinity
+EOF
+runuser -u rp-vm -- unshare --user --map-root-user --net --fork sh "$NSH" > /run/$ID.ns.out 2>&1 &
+for _ in $(seq 50); do grep -q ready /run/$ID.ns.out 2>/dev/null && break; sleep 0.1; done
+NSPID=$(cat "$PIDF")
+grep -q ready /run/$ID.ns.out || { ev "$ID netns setup failed: $(tr '\n' ' ' < /run/$ID.ns.out)"; [ -n "$NSPID" ] && kill "$NSPID"; exit 1; }
+
+# 2) slirp4netns as rp-vm provides tap0 (the netns' uplink), no access to host loopback.
+runuser -u rp-vm -- slirp4netns --configure --mtu=65520 --disable-host-loopback "$NSPID" tap0 > /run/$ID.slirp.out 2>&1 &
+SLPID=$!; t0=$(date +%s%N)
+for _ in $(seq 100); do nsenter -t "$NSPID" -n ip -4 route show default 2>/dev/null | grep -q tap0 && break; sleep 0.05; done
+nsenter -t "$NSPID" -n ip -4 route show default | grep -q tap0 || { ev "$ID slirp4netns uplink not ready: $(tr '\n' ' ' < /run/$ID.slirp.out)"; kill "$SLPID" "$NSPID"; exit 1; }
+ev "$ID slirp4netns uplink ready in $(( ($(date +%s%N) - t0) / 1000000 )) ms"
+
+# 3) Jail: chroot with hard-linked kernel and rootfs, the VM config, then the jailer.
+R=$JAIL/firecracker/$ID/root; mkdir -p "$R"
+ln "$IMG/$(readlink $IMG/vmlinux)" "$R/vmlinux"; ln "$P" "$R/rootfs.ext4"
+cat > "$R/vm.json" <<EOF
+{ "boot-source": { "kernel_image_path": "/vmlinux",
+    "boot_args": "console=ttyS0 reboot=k panic=1 pci=off ro init=/sbin/rp-netinit ip=172.30.0.2::172.30.0.1:255.255.255.252::eth0:off rp_lan=$LAN_GW rp_host=$HOST_IP" },
+  "drives": [ { "drive_id": "rootfs", "path_on_host": "/rootfs.ext4", "is_root_device": true, "is_read_only": true } ],
+  "network-interfaces": [ { "iface_id": "eth0", "guest_mac": "06:00:AC:1E:00:02", "host_dev_name": "fc0" } ],
+  "machine-config": { "vcpu_count": 1, "mem_size_mib": 512 } }
+EOF
+chown -R 2003:2003 "$R"
+mkdir -p /sys/fs/cgroup/runnerpool-vm
+echo "+cpu +memory +pids" > /sys/fs/cgroup/runnerpool-vm/cgroup.subtree_control 2>/dev/null
+echo "200000 100000" > /sys/fs/cgroup/runnerpool-vm/cpu.max; echo 4G > /sys/fs/cgroup/runnerpool-vm/memory.max
+ev "$ID start (jailer, uid 2003, netns pid $NSPID, slirp4netns pid $SLPID)"
+s=$(date +%s%N)
+out=$(timeout 120 "$FCDIR/jailer" --id "$ID" --exec-file "$FCDIR/firecracker" --uid 2003 --gid 2003 \
+  --chroot-base-dir "$JAIL" --netns "/proc/$NSPID/ns/net" --new-pid-ns --cgroup-version 2 \
+  --parent-cgroup runnerpool-vm --cgroup cpu.max="100000 100000" --cgroup memory.max=671088640 \
+  -- --no-api --config-file /vm.json --level Error 2>&1)
+rc=$?; e=$(date +%s%N)
+ev "$ID exit=$rc wall_ms=$(( (e - s) / 1000000 ))"
+echo "$out" | grep -E '^RP-' | while read -r l; do ev "$ID $l"; done
+[ $rc -ne 0 ] && echo "$out" | tail -15 | while read -r l; do ev "$ID err: $l"; done
+ev "$ID egress counters: $(nft list table inet runnerpool | grep -o 'packets [0-9]*' | tr '\n' ' ')"
+
+# 4) Cleanup of this VM's own jail, slirp4netns, netns and cgroup; then verify.
+kill "$SLPID" "$NSPID" 2>/dev/null
+for _ in $(seq 20); do kill -0 "$SLPID" 2>/dev/null || kill -0 "$NSPID" 2>/dev/null || break; sleep 0.25; done
+rm -rf "$JAIL/firecracker/$ID" /run/$ID.ns.out /run/$ID.slirp.out "$NSH" "$PIDF"
+rmdir /sys/fs/cgroup/runnerpool-vm/$ID 2>/dev/null
+left="procs=$( { kill -0 "$SLPID" 2>/dev/null && echo; kill -0 "$NSPID" 2>/dev/null && echo; } | wc -l) jail=$([ -e "$JAIL/firecracker/$ID" ] && echo 1 || echo 0) cgroup=$([ -e /sys/fs/cgroup/runnerpool-vm/$ID ] && echo 1 || echo 0)"
+ev "$ID cleanup $left"

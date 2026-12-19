@@ -1,0 +1,50 @@
+#!/bin/sh
+# RunnerPool micro-benchmark: the same workload on the WSL host, in a container worker and in
+# a microVM worker, so their CPU, process-start and disk costs can be compared directly.
+#   rp-bench WORKDIR      prints "RP-BENCH <name> <seconds>" lines (lower is better) and
+#                         "RP-MEMCHECK <point>" markers (the microVM launcher records the VM's
+#                         host memory at each marker)
+# Needs only sh, python3, dd and coreutils, all in the runner image. Runs as an unprivileged
+# user; WORKDIR must be on the filesystem a job's workspace would use.
+set -eu
+W=${1:?workdir}; mkdir -p "$W"; cd "$W"
+now() { date +%s.%N; }
+t() { name=$1; shift; s=$(now)
+      if "$@" >/dev/null 2>&1; then e=$(now); echo "RP-BENCH $name $(echo "$s $e" | awk '{printf "%.3f", $2-$1}')"
+      else echo "RP-BENCH $name FAILED"; fi; }
+
+cpu1() { python3 -c 'x=0
+for i in range(30_000_000): x += i*i'; }
+cpu3() { for _ in 1 2 3; do cpu1 & done; wait; }
+spawn() { i=0; while [ $i -lt 3000 ]; do /bin/true; i=$((i+1)); done; }
+pystart() { i=0; while [ $i -lt 200 ]; do python3 -c pass; i=$((i+1)); done; }
+seqw() { dd if=/dev/zero of=seq.bin bs=1M count=1024 conv=fsync; }
+seqr() { dd if=seq.bin of=/dev/null bs=1M; }
+small() { python3 - <<'EOF'
+import os
+os.makedirs("small", exist_ok=True)
+d = b"x" * 4096
+for i in range(20000):
+    with open(f"small/f{i}", "wb") as f: f.write(d)
+for i in range(20000):
+    with open(f"small/f{i}", "rb") as f: f.read()
+for i in range(20000): os.remove(f"small/f{i}")
+os.sync()
+EOF
+}
+anon() { python3 -c 'b = b"\x01" * (2 << 30); print(len(b))'; }
+
+echo "RP-BENCH-START host=$(uname -n) nproc=$(nproc) kernel=$(uname -r)"
+t cpu_1thread cpu1
+t cpu_3threads cpu3
+t spawn_3000 spawn
+t python_start_200 pystart
+t disk_seq_write_1g seqw
+t disk_seq_read_1g seqr
+rm -f seq.bin
+t small_files_20k small
+echo "RP-MEMCHECK after-disk"
+t anon_2g anon
+echo "RP-MEMCHECK after-anon"
+cd /; rm -rf "$W"
+echo "RP-BENCH-END"

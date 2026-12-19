@@ -1,0 +1,13 @@
+#!/bin/sh
+# Reads a fine-grained token on stdin and installs it as /etc/runnerpool/github.token
+# (root, 0400). Never prints it. Usage, typed on the host (input not echoed):
+#   wsl -d <distro> -u root -e sh -c "stty -echo; head -n1 | /usr/local/sbin/runnerpool-token-recv; stty echo"
+umask 077
+t=$(tr -d '\r\n ')
+case "$t" in
+  github_pat_?*) printf %s "$t" > /etc/runnerpool/github.token.new
+                 chmod 400 /etc/runnerpool/github.token.new
+                 mv -f /etc/runnerpool/github.token.new /etc/runnerpool/github.token
+                 echo "installed, length ${#t}" ;;
+  *) echo "no token parsed; nothing installed"; exit 1 ;;
+esac
