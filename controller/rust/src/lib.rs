@@ -131,7 +131,37 @@ impl Config {
 pub struct Worker {
     pub name: String,
     pub active: bool,
-    pub since: Option<DateTime<Utc>>,
+    /// Age derived from systemd's monotonic state-change timestamp.
+    pub age: Option<Duration>,
+}
+
+/// Parse systemd's `StateChangeTimestampMonotonic` value (microseconds since boot).
+/// Empty, `n/a`, and zero are the documented absent/unset forms.
+fn parse_systemd_monotonic_timestamp(value: &str) -> Result<Option<Duration>> {
+    let value = value.trim();
+    if value.is_empty() || value == "n/a" || value == "0" {
+        return Ok(None);
+    }
+    let micros: u64 = value
+        .parse()
+        .with_context(|| format!("invalid systemd monotonic timestamp {value:?}"))?;
+    Ok(Some(Duration::from_micros(micros)))
+}
+
+/// Read the same CLOCK_MONOTONIC clock used by systemd's monotonic timestamps.
+fn monotonic_now() -> Result<Duration> {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` points to writable storage for one `timespec` as required by clock_gettime.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("read CLOCK_MONOTONIC");
+    }
+    let secs = u64::try_from(ts.tv_sec).context("CLOCK_MONOTONIC returned negative seconds")?;
+    let nanos =
+        u32::try_from(ts.tv_nsec).context("CLOCK_MONOTONIC returned invalid nanoseconds")?;
+    Ok(Duration::new(secs, nanos))
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -378,24 +408,40 @@ impl WorkerRuntime for SystemRuntime {
             let active = fields
                 .get(2)
                 .is_some_and(|s| matches!(*s, "active" | "activating" | "reloading"));
-            let since_output = Command::new(&self.systemctl)
-                .args(["show", "--property=ActiveEnterTimestamp", "--value", unit])
+            let age_output = Command::new(&self.systemctl)
+                .args([
+                    "show",
+                    "--property=StateChangeTimestampMonotonic",
+                    "--value",
+                    unit,
+                ])
                 .output()
-                .await?;
-            let since = String::from_utf8_lossy(&since_output.stdout)
-                .trim()
-                .to_owned();
-            let since = if since.is_empty() || since == "n/a" {
-                None
-            } else {
-                chrono::DateTime::parse_from_str(&since, "%a %Y-%m-%d %H:%M:%S %Z")
-                    .ok()
-                    .map(|d| d.with_timezone(&Utc))
+                .await
+                .with_context(|| format!("run systemctl show for {unit}"))?;
+            if !age_output.status.success() {
+                bail!(
+                    "systemctl show failed for {unit}: {}",
+                    String::from_utf8_lossy(&age_output.stderr).trim()
+                );
+            }
+            let timestamp =
+                parse_systemd_monotonic_timestamp(&String::from_utf8_lossy(&age_output.stdout))?;
+            let age = match timestamp {
+                Some(timestamp) => {
+                    let now = monotonic_now()?;
+                    Some(now.checked_sub(timestamp).with_context(|| {
+                        format!("systemd monotonic timestamp for {unit} is in the future")
+                    })?)
+                }
+                None if active => bail!(
+                    "systemd returned no monotonic state-change timestamp for active worker {unit}"
+                ),
+                None => None,
             };
             found.push(Worker {
                 name: unit.trim_end_matches(".service").to_owned(),
                 active,
-                since,
+                age,
             });
         }
         Ok(found)
@@ -509,10 +555,8 @@ impl<G: GitHubApi, R: WorkerRuntime> Controller<G, R> {
                 stopped.push(worker.name.clone());
                 continue;
             }
-            if runner.is_none() || runner.is_some_and(|r| r.status != "online") {
-                let expired = worker.since.is_some_and(|t| {
-                    (now - t).to_std().unwrap_or_default() >= self.cfg.online_timeout
-                });
+            if runner.is_none() || runner.is_some_and(|r| r.status != "online" && !r.busy) {
+                let expired = worker.age.is_some_and(|age| age >= self.cfg.online_timeout);
                 if expired {
                     self.runtime.stop(&kind, &worker.name).await?;
                     stopped.push(worker.name.clone());

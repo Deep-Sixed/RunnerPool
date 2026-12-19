@@ -115,7 +115,7 @@ fn worker(name: &str, active: bool, age: i64) -> Worker {
     Worker {
         name: name.into(),
         active,
-        since: Some(Utc::now() - ChronoDuration::seconds(age)),
+        age: Some(Duration::from_secs(age as u64)),
     }
 }
 
@@ -176,6 +176,30 @@ async fn times_out_worker_that_never_registers() {
     let mut c = Controller::new(config(), gh, rt);
     let out = c.reconcile(Kind::Container, Utc::now()).await.unwrap();
     assert_eq!(out.stopped, vec!["rp-w-rust-no-registration"]);
+}
+
+#[tokio::test]
+async fn offline_busy_runner_is_protected_from_registration_timeout() {
+    let gh = FakeGitHub::default();
+    let mut offline_busy = runner("rp-w-rust-busy-offline", true);
+    offline_busy.status = "offline".into();
+    gh.set(
+        &Kind::Container,
+        Snapshot {
+            runners: vec![offline_busy],
+            jobs: vec![],
+        },
+    );
+    let rt = FakeRuntime::default();
+    *rt.workers
+        .lock()
+        .unwrap()
+        .entry("rp-w-".into())
+        .or_default() = vec![worker("rp-w-rust-busy-offline", true, 200)];
+    let mut c = Controller::new(config(), gh, rt);
+    let out = c.reconcile(Kind::Container, Utc::now()).await.unwrap();
+    assert!(out.stopped.is_empty());
+    assert!(c.runtime.stopped.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
