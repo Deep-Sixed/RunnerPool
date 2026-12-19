@@ -23,6 +23,7 @@ A fixed runner fleet can serialize independent CI jobs and leave compute idle wh
 | 4 | Bounded pool prototype and benchmarks | **Done** for containers (1–4 workers, [w1–w4](docs/benchmarks/)) and microVMs (single jobs, [micro-benchmarks](docs/benchmarks/)) |
 | 5 | Failure recovery, cancellation, credential lifetime, isolation, resource exhaustion | **Partly done**: cleanup, egress and credential handling verified; cancellation and exhaustion not systematically tested |
 | 6 | Integration with existing projects | **Not started**: waits for the gates below |
+| 7 | Controller as a long-running service | **Implemented, in qualification**: `runnerpoold` in Rust ([ADR 0002](docs/adr/0002-controller-in-rust.md)); not installed as a service yet |
 
 ## Security boundaries
 
@@ -35,7 +36,14 @@ production CI yet: OmniLink's production runner is separate and was not changed.
 
 **Implemented** (`controller/`):
 
-- `runnerpool`: a controller for single-use JIT workers: spawn, autoscale on queued jobs,
+- `runnerpoold` (Rust, [ADR 0002](docs/adr/0002-controller-in-rust.md),
+  [README](controller/runnerpoold/README.md)): the controller as a systemd service. Each pass
+  rebuilds its state from systemd and GitHub, counts starting workers as supply, enforces
+  pool limits and a host-wide budget, stops workers that never come online or run too long,
+  deletes orphaned registrations, and touches only the workers it owns. Tested against a fake
+  GitHub API and a simulated host; not yet installed as a service on P70.
+- `runnerpool` (bash): the worker launchers (`launch`, `stop-local`, used by `runnerpoold`),
+  plus the prototype controller kept as the rollback: spawn, autoscale on queued jobs,
   stop, reap, metrics sampling and reports. Container workers are rootless Podman as
   `rp-worker` (uid 2002); microVM workers are Firecracker under the jailer as `rp-vm`
   (uid 2003).
@@ -58,9 +66,13 @@ containers for trusted CI, microVMs for untrusted or higher-risk work.
 - Moving OmniLink's production CI onto RunnerPool needs the owner's approval.
 - Cancellation, host restarts mid-job and resource exhaustion are not yet systematically
   tested.
-- One host only; the controller is a shell script with no high availability.
+- The Rust controller still has to be qualified on P70: a read-only plan, a dry-run
+  service, then live on the experimental labels.
+- One host only; no high availability.
 
 `tests/check.sh` runs shell syntax checks, ShellCheck and the security invariants (egress
-coverage for every worker uid, among others); CI runs it on every push.
+coverage for every worker uid, among others), and `cargo test` in `controller/runnerpoold`
+runs the controller's unit and scenario tests; CI runs both, with rustfmt and Clippy, on
+every push.
 
 - Phase 0, the P70 hardware and virtualization audit: [docs/phase-0-p70-audit.md](docs/phase-0-p70-audit.md).
