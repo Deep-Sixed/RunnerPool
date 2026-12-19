@@ -10,4 +10,5 @@ MAX=4
 #VM_MEM=4096      # MiB; 4096 ran the OmniLink suite as fast as 5120 (vm4-4gib)
 #VM_SCRATCH=20
 #VM_SCRATCH_ALLOC=sparse   # microVM scratch image: sparse | falloc | zero
+#VM_NOSYNC=0               # 1: fsync is a no-op inside microVM workers
 #VM_TRIM_MB=0      # guest drops clean page cache above this many MiB (0 = off)
