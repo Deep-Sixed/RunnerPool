@@ -1,0 +1,103 @@
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use runnerpoold::backend::Systemd;
+use runnerpoold::config::Config;
+use runnerpoold::controller::{Controller, Outcome, SystemClock};
+use runnerpoold::forge::GitHub;
+use runnerpoold::model::Secret;
+
+/// RunnerPool controller: keeps disposable GitHub Actions workers matched to queued jobs.
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    #[arg(long, short, default_value = "/etc/runnerpool/runnerpoold.toml")]
+    config: PathBuf,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run as a service: a reconciliation pass every poll_interval_s.
+    Run {
+        /// Log what would be done; change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// One pass. With --apply it acts; without, it only prints the plan.
+    Once {
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Validate the config file and exit.
+    CheckConfig,
+}
+
+fn controller(cfg: Config) -> Result<Controller<GitHub, Systemd, SystemClock>> {
+    let token = std::fs::read_to_string(&cfg.token_file)
+        .with_context(|| format!("reading token {}", cfg.token_file.display()))?;
+    let forge = GitHub::new(&cfg.api_url, &cfg.repo, Secret::new(token.trim().to_string()))?;
+    let backend = Systemd { launcher: cfg.launcher.clone(), secret_dir: cfg.secret_dir.clone() };
+    Ok(Controller::new(cfg, forge, backend, SystemClock))
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_target(false)
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
+        .init();
+    let cli = Cli::parse();
+    let cfg = Config::load(&cli.config)?;
+    match cli.cmd {
+        Cmd::CheckConfig => {
+            println!("{} ok: instance {}, {} pool(s)", cli.config.display(), cfg.instance, cfg.pools.len());
+        }
+        Cmd::Once { apply } => {
+            let mut c = controller(cfg)?;
+            c.dry_run = !apply;
+            let pass = c.tick().await;
+            for st in &pass.plan.pools {
+                println!(
+                    "pool {}: queued={} starting={} idle={} busy={} stopping={} others={} -> launch {} retire {}",
+                    st.pool,
+                    st.queued.map_or("unknown".into(), |q| q.to_string()),
+                    st.starting,
+                    st.idle,
+                    st.busy,
+                    st.stopping,
+                    st.others_of_kind,
+                    st.launch,
+                    st.retire
+                );
+            }
+            for n in &pass.plan.notes {
+                println!("note: {n}");
+            }
+            for (i, a) in pass.plan.actions.iter().enumerate() {
+                let o = pass.outcomes.get(i).map_or("planned".to_string(), |o| match o {
+                    Outcome::Done => "done".into(),
+                    Outcome::Skipped(w) => format!("skipped: {w}"),
+                    Outcome::Failed(w) => format!("FAILED: {w}"),
+                });
+                println!("action: {a:?} -> {o}");
+            }
+        }
+        Cmd::Run { dry_run } => {
+            let mut c = controller(cfg)?;
+            c.dry_run = dry_run;
+            let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            let shutdown = async move {
+                tokio::select! {
+                    _ = term.recv() => {}
+                    _ = tokio::signal::ctrl_c() => {}
+                }
+            };
+            c.run(shutdown).await;
+        }
+    }
+    Ok(())
+}

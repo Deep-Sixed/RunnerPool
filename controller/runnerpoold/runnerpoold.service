@@ -1,0 +1,27 @@
+# /etc/systemd/system/runnerpoold.service — the RunnerPool controller.
+# Not enabled by default. Qualify first with `runnerpoold once` (a read-only plan), then
+# `runnerpoold run --dry-run`. Workers are systemd units of their own (rp-w-* / rp-v-*), so
+# stopping or restarting this service leaves running jobs alone; the next start adopts them.
+# Rollback: `systemctl disable --now runnerpoold` and use `runnerpool autoscale` as before.
+[Unit]
+Description=RunnerPool controller
+Wants=network-online.target
+After=network-online.target runnerpool-egress.service
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/sbin/runnerpoold --config /etc/runnerpool/runnerpoold.toml check-config
+ExecStart=/usr/local/sbin/runnerpoold --config /etc/runnerpool/runnerpoold.toml run
+Restart=on-failure
+RestartSec=10
+# Only the controller process: worker units are separate and keep running.
+KillMode=process
+TimeoutStopSec=30
+# Runs as root: the bash launcher it calls needs systemd-run, podman as rp-worker (whose
+# storage is under /home) and the Firecracker jailer, so the usual sandboxing options would
+# break the launchers.
+PrivateTmp=yes
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=multi-user.target
