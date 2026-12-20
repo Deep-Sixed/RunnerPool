@@ -1,10 +1,10 @@
 # RunnerPool
 
-An experimental control plane for elastic, isolated, self-hosted GitHub Actions runner pools on local compute infrastructure.
+A control plane for elastic, isolated, self-hosted GitHub Actions runner pools on local compute infrastructure.
 
 ## Problem
 
-A fixed runner fleet can serialize independent CI jobs and leave compute idle when demand drops. RunnerPool will investigate provisioning disposable workers on demand, with bounded concurrency and predictable cleanup.
+A fixed runner fleet can serialize independent CI jobs and leave compute idle when demand drops. RunnerPool provisions disposable workers on demand, with bounded concurrency and predictable cleanup.
 
 ## Initial design
 
@@ -12,6 +12,10 @@ A fixed runner fleet can serialize independent CI jobs and leave compute idle wh
 - Bank: a logical subdivision of a pool with common OS, image, labels and trust policy.
 - Worker: an isolated, preferably single-job GitHub Actions runner.
 - Controller: reconciles queued demand, capacity, provisioning, registration, retirement and failures.
+
+Here, **elastic** means the controller adds disposable workers when queued demand exceeds
+available capacity and retires them after the configured idle timeout, within concurrency and
+resource limits.
 
 ## Investigation tracks
 
@@ -28,10 +32,24 @@ A fixed runner fleet can serialize independent CI jobs and leave compute idle wh
 
 Public-repository code must be treated as potentially untrusted. Do not execute unreviewed fork jobs on a persistent or privileged runner. Prefer GitHub-hosted runners for public pull requests. Any local untrusted workload requires a separately validated disposable isolation boundary, restricted networking, no host credentials or sensitive mounts, and a tightly scoped registration mechanism. The controller and its credentials must remain outside worker environments. Containers alone are not assumed to provide a sufficient hostile-workload boundary.
 
-## Status
+## Qualification status
 
-**Prototype, running on one host (P70) for benchmarks only; no high availability.** Nothing
-here serves production CI yet: OmniLink's production runner is separate and was not changed.
+**Checkpoint: 2026-12-20.** RunnerPool has passed trusted container qualification on Friday.
+The controller is installed there but stopped and disabled; installed qualification artifacts
+remain. No production runner routing was changed. Production activation has not been authorized.
+
+| Track | Status | Evidence / limitation |
+|---|---|---|
+| Rust controller tests | **Passed** | 22/22 tests; formatting, release build and `tests/check.sh` passed. |
+| Trusted container execution | **Passed** | OmniLink workflow [#50587508825](https://github.com/Deep-Sixed/OmniLink/actions/runs/50587508825) passed 1,171 tests on Friday. The experimental worker was reconciled and removed. |
+| Firecracker installation | **Complete** | Firecracker 1.18.0 and guest artifacts are installed on Friday. |
+| Firecracker functional qualification | **Blocked** | Friday's AppArmor policy denied the required unprivileged user namespace before VM creation. AppArmor restrictions were preserved. |
+| Firecracker lifecycle and memory admission | **Not qualified** | No VM launched on Friday, so controller-driven VM lifecycle and live memory admission remain unverified there. |
+| Production activation | **Not authorized** | Friday's controller is inactive and disabled; `VM_MAX=0`. Existing production runners remain separate. |
+
+Historical P70 backend and benchmark evidence is recorded in the [Phase 1 log](docs/phase-1-log.md),
+[Phase 1E](docs/phase-1e-firecracker.md) and [benchmarks](docs/benchmarks/). Those results do
+not qualify Friday's Firecracker controller path.
 
 **Implemented** (`controller/`):
 
@@ -47,7 +65,7 @@ here serves production CI yet: OmniLink's production runner is separate and was 
   tests. It launches workers through the existing Bash command and is not installed or enabled
   by the host setup script.
 
-**Tested on P70** (see [the Phase 1 log](docs/phase-1-log.md),
+**Historical P70 backend tests** (see [the Phase 1 log](docs/phase-1-log.md),
 [Phase 1E](docs/phase-1e-firecracker.md) and [benchmarks](docs/benchmarks/)): 14 real
 OmniLink jobs in containers and 4 in microVMs, all passed with nothing left behind;
 egress blocking for both uids; concurrency 1–4; CPU, memory and disk micro-benchmarks.
@@ -55,13 +73,14 @@ egress blocking for both uids; concurrency 1–4; CPU, memory and disk micro-ben
 **Decision:** [ADR 0001](docs/adr/0001-worker-isolation-backend.md) (accepted):
 containers for trusted CI, microVMs for untrusted or higher-risk work.
 
-**Gates still open before any real use:**
+**Remaining gates before production use:**
 
 - Untrusted public pull requests stay on GitHub-hosted runners until the owner decides
   otherwise.
 - Moving OmniLink's production CI onto RunnerPool needs the owner's approval.
-- Cancellation, host restarts mid-job and resource exhaustion are not yet systematically
-  tested.
+- Cancellation and host/controller restarts during active jobs need further qualification.
+- Live Firecracker memory admission remains unqualified; the automated admission tests do
+  not establish safe VM capacity on a host.
 
 ## Rust controller (qualification)
 
