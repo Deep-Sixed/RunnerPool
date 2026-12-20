@@ -2,6 +2,7 @@
 //! talks to it only through [`Forge`], so another job source (QuorumGit) can be added as a
 //! second implementation without touching reconciliation.
 
+use chrono::{DateTime, Utc};
 use std::time::Duration;
 
 use reqwest::StatusCode;
@@ -42,8 +43,8 @@ pub trait Forge {
     /// Every runner registered with the repository. All pages or an error, never part.
     async fn runners(&self) -> ForgeResult<Vec<GhRunner>>;
     /// The labels of every queued job, across all queued and in-progress workflow runs.
-    /// All pages or an error. Pools count their demand with [`job_matches`].
-    async fn queued_jobs(&self) -> ForgeResult<Vec<Vec<String>>>;
+    /// All queued and in-progress jobs across all pages, or an error.
+    async fn jobs(&self) -> ForgeResult<Vec<ForgeJob>>;
     /// Registers a one-time runner named `name` carrying only `label`.
     async fn register(&self, name: &str, label: &str) -> ForgeResult<Jit>;
     /// Deletes a registration. A busy runner is refused with [`ForgeError::Busy`].
@@ -77,12 +78,22 @@ struct Run {
 #[derive(Deserialize)]
 struct JobsPage {
     total_count: usize,
-    jobs: Vec<Job>,
+    jobs: Vec<ApiJob>,
 }
 #[derive(Deserialize)]
-struct Job {
+struct ApiJob {
     status: String,
     labels: Vec<String>,
+    runner_name: Option<String>,
+    started_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgeJob {
+    pub status: String,
+    pub labels: Vec<String>,
+    pub runner_name: Option<String>,
+    pub started_at: Option<DateTime<Utc>>,
 }
 #[derive(Deserialize)]
 struct JitResponse {
@@ -92,12 +103,6 @@ struct JitResponse {
 #[derive(Deserialize)]
 struct JitRunner {
     id: u64,
-}
-
-/// A job is demand for a pool only if every label it asks for is the pool's label: the
-/// workers carry that one label and nothing else, so they cannot serve anything wider.
-pub fn job_matches(job_labels: &[String], label: &str) -> bool {
-    !job_labels.is_empty() && job_labels.iter().all(|l| l.eq_ignore_ascii_case(label))
 }
 
 fn unavailable(what: &str, e: impl std::fmt::Display) -> ForgeError {
@@ -162,8 +167,8 @@ impl Forge for GitHub {
         self.all_pages("/actions/runners", |p: RunnersPage| (p.total_count, p.runners)).await
     }
 
-    async fn queued_jobs(&self) -> ForgeResult<Vec<Vec<String>>> {
-        let mut queued = Vec::new();
+    async fn jobs(&self) -> ForgeResult<Vec<ForgeJob>> {
+        let mut jobs_out = Vec::new();
         for status in ["queued", "in_progress"] {
             let runs = self
                 .all_pages(&format!("/actions/runs?status={status}"), |p: RunsPage| (p.total_count, p.workflow_runs))
@@ -174,10 +179,15 @@ impl Forge for GitHub {
                         (p.total_count, p.jobs)
                     })
                     .await?;
-                queued.extend(jobs.into_iter().filter(|j| j.status == "queued").map(|j| j.labels));
+                jobs_out.extend(jobs.into_iter().map(|j| ForgeJob {
+                    status: j.status,
+                    labels: j.labels,
+                    runner_name: j.runner_name,
+                    started_at: j.started_at,
+                }));
             }
         }
-        Ok(queued)
+        Ok(jobs_out)
     }
 
     async fn register(&self, name: &str, label: &str) -> ForgeResult<Jit> {
@@ -208,19 +218,11 @@ impl Forge for GitHub {
 
 #[cfg(test)]
 mod tests {
-    use super::job_matches;
-
-    fn v(l: &[&str]) -> Vec<String> {
-        l.iter().map(|s| s.to_string()).collect()
-    }
-
+    use super::ApiJob;
     #[test]
-    fn label_matching() {
-        assert!(job_matches(&v(&["runnerpool-exp"]), "runnerpool-exp"));
-        assert!(job_matches(&v(&["RunnerPool-Exp"]), "runnerpool-exp"));
-        // Workers carry one label only, so a job also asking for self-hosted is not theirs.
-        assert!(!job_matches(&v(&["self-hosted", "runnerpool-exp"]), "runnerpool-exp"));
-        assert!(!job_matches(&v(&["ubuntu-latest"]), "runnerpool-exp"));
-        assert!(!job_matches(&v(&[]), "runnerpool-exp"));
+    fn parses_job_runner_and_start_time() {
+        let j: ApiJob = serde_json::from_str(r#"{"status":"in_progress","labels":["self-hosted","linux","x64","pool"],"runner_name":"rp-w-p70a-ct-12345678","started_at":"2026-12-20T10:00:00Z"}"#).unwrap();
+        assert_eq!(j.runner_name.as_deref(), Some("rp-w-p70a-ct-12345678"));
+        assert_eq!(j.started_at.unwrap().to_rfc3339(), "2026-12-20T10:00:00+00:00");
     }
 }

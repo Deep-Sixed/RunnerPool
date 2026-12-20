@@ -1,4 +1,4 @@
-# runnerpoold configuration: /etc/runnerpool/runnerpoold.toml (root 0600 or 0644; no secrets).
+# runnerpoold configuration: /etc/runnerpool/runnerpoold.toml (root-owned; no secrets).
 # Check it with: runnerpoold --config /etc/runnerpool/runnerpoold.toml check-config
 
 # Owner id in every worker name this controller starts (rp-w-<instance>-<pool>-<id>).
@@ -16,10 +16,12 @@ repo = "OWNER/REPO"
 [budget]
 cpus = 6
 memory_mib = 12288
+memory_reserve_mib = 4096
 
 [timeouts]
 register_s = 300        # stop a worker whose runner is not online this long after start
-max_job_s = 10800       # stop any worker older than this (job time limit)
+max_job_s = 10800       # optional; measured from GitHub's job started_at
+force_max_job = false   # busy jobs are never stopped unless explicitly enabled
 scale_in_idle_s = 300   # retire idle workers above min_idle after this long without demand
 
 # The labels below are the experimental ones. Production workflows do not use them, so
@@ -28,6 +30,7 @@ scale_in_idle_s = 300   # retire idle workers above min_idle after this long wit
 name = "ct"
 kind = "container"
 label = "runnerpool-exp"
+capabilities = ["self-hosted", "linux", "x64"]
 max = 2
 min_idle = 0
 cpus = 3
@@ -39,4 +42,4 @@ memory_mib = 5120       # --memory=5g in the container launcher
 #label = "runnerpool-vm"
 #max = 2
 #cpus = 3
-#memory_mib = 4224      # 4096 MiB guest + 128 MiB VMM overhead (the launcher's cgroup cap)
+#memory_mib = 4224      # 4096 MiB guest + 128 MiB VMM overhead; applied by the launcher

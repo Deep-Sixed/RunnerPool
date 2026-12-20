@@ -121,6 +121,21 @@ async fn a_worker_that_never_comes_online_is_stopped_and_replaced() {
 }
 
 #[tokio::test]
+async fn registration_timeout_does_not_stop_a_runner_that_became_busy() {
+    let w = World::new().await;
+    let mut c = w.controller("");
+    w.gh.queue(&[LABEL]);
+    c.tick().await;
+    let name = w.ours().pop().unwrap();
+    w.clock.advance(300);
+    w.gh.hub().busy_on_delete.push(name.clone());
+    let p = c.tick().await;
+    assert!(matches!(p.outcomes.first(), Some(Outcome::Skipped(_))));
+    assert!(w.host.st().stops.is_empty(), "busy refusal prevents stopping the unit");
+    assert!(w.host.names().contains(&name));
+}
+
+#[tokio::test]
 async fn a_unit_with_no_registration_at_all_is_stopped_after_the_timeout() {
     let w = World::new().await;
     let mut c = w.controller("");
@@ -301,19 +316,18 @@ async fn min_idle_keeps_warm_workers() {
     w.gh.come_online(&name);
     w.clock.advance(3000);
     assert!(c.tick().await.plan.actions.is_empty(), "the warm worker is kept");
-    // Past max_job_s even an idle warm worker is recycled: stopped and replaced.
+    // Idle warm workers are not terminated based on worker age.
     w.clock.advance(600);
     let p = c.tick().await;
-    assert!(matches!(
-        p.plan.actions.as_slice(),
-        [Action::Stop { reason: Reason::MaxJobTime, .. }, Action::Launch { .. }]
-    ));
+    assert!(p.plan.actions.is_empty());
 }
 
 #[tokio::test]
 async fn a_job_past_max_job_s_is_stopped() {
     let w = World::new().await;
     let mut c = w.controller("");
+    c.cfg.timeouts.max_job_s = Some(3600);
+    c.cfg.timeouts.force_max_job = true;
     w.gh.queue(&[LABEL]);
     c.tick().await;
     let name = w.ours().pop().unwrap();
@@ -340,6 +354,81 @@ async fn a_job_past_max_job_s_is_stopped() {
     w.clock.advance(15);
     let p = c.tick().await;
     assert!(p.plan.actions.iter().any(|a| matches!(a, Action::Deregister { name: n, .. } if *n == name)));
+}
+
+#[tokio::test]
+async fn max_job_duration_uses_job_start_not_worker_start() {
+    let w = World::new().await;
+    let mut c = w.controller("");
+    c.cfg.timeouts.max_job_s = Some(3600);
+    c.cfg.timeouts.force_max_job = true;
+    w.gh.queue(&[LABEL]);
+    c.tick().await;
+    let name = w.ours().pop().unwrap();
+    w.gh.come_online(&name);
+    w.clock.advance(7200);
+    w.gh.queue(&[LABEL]);
+    w.gh.assign_at(&name, LABEL, w.clock.0.load(std::sync::atomic::Ordering::SeqCst));
+    let p = c.tick().await;
+    assert!(p.plan.actions.iter().all(|a| !matches!(a, Action::Stop { reason: Reason::MaxJobTime, .. })));
+    assert!(w.host.names().contains(&name));
+}
+
+#[tokio::test]
+async fn vm_memory_admission_defers_and_resumes_without_stopping_workers() {
+    let w = World::new().await;
+    let vm = r#"
+[[pool]]
+name = "vm"
+kind = "vm"
+label = "runnerpool-vm"
+max = 2
+cpus = 3
+memory_mib = 4224
+"#;
+    let mut c = w.controller(vm);
+    w.gh.queue(&[VM_LABEL]);
+    w.gh.queue(&[VM_LABEL]);
+    w.host.st().vm_memory = Some(runnerpoold::backend::VmMemorySnapshot {
+        linux_available_bytes: 9 * 1024 * 1024 * 1024,
+        windows_available_bytes: None,
+        cgroup_used_bytes: 0,
+        cgroup_count: 0,
+    });
+    let p = c.tick().await;
+    assert_eq!(launches(&p), 1, "reserve leaves room for exactly one VM");
+    assert!(p.plan.notes.iter().any(|n| n.contains("memory admission allows 1 of 2")));
+    let name = w.ours().into_iter().find(|n| n.starts_with("rp-v-")).unwrap();
+    w.host.st().vm_memory = Some(runnerpoold::backend::VmMemorySnapshot {
+        linux_available_bytes: 16 * 1024 * 1024 * 1024,
+        windows_available_bytes: None,
+        cgroup_used_bytes: 0,
+        cgroup_count: 1,
+    });
+    w.clock.advance(15);
+    assert_eq!(launches(&c.tick().await), 1, "capacity return starts one replacement");
+    assert!(w.host.st().stops.is_empty(), "memory admission never stops a running worker");
+    assert!(w.host.names().contains(&name));
+}
+
+#[tokio::test]
+async fn unavailable_vm_memory_telemetry_defers_new_workers() {
+    let w = World::new().await;
+    let vm = r#"
+[[pool]]
+name = "vm"
+kind = "vm"
+label = "runnerpool-vm"
+max = 2
+cpus = 3
+memory_mib = 4224
+"#;
+    let mut c = w.controller(vm);
+    w.gh.queue(&[VM_LABEL]);
+    w.host.st().vm_memory = None;
+    let p = c.tick().await;
+    assert_eq!(launches(&p), 0);
+    assert!(p.plan.notes.iter().any(|n| n.contains("telemetry unavailable")));
 }
 
 #[tokio::test]
@@ -377,11 +466,12 @@ async fn failed_registrations_back_off_too() {
 async fn jobs_asking_for_more_than_the_pool_label_are_not_demand() {
     let w = World::new().await;
     let mut c = w.controller("");
-    w.gh.queue(&["self-hosted", LABEL]);
+    w.gh.queue(&["self-hosted", "linux", "x64", LABEL]);
+    w.gh.queue(&["self-hosted", "linux", "x64", LABEL, "gpu"]);
     w.gh.queue(&["ubuntu-latest"]);
     let p = c.tick().await;
-    assert_eq!(p.plan.pools[0].queued, Some(0));
-    assert_eq!(launches(&p), 0);
+    assert_eq!(p.plan.pools[0].queued, Some(1));
+    assert_eq!(launches(&p), 1);
 }
 
 #[tokio::test]

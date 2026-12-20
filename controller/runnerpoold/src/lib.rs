@@ -7,3 +7,4 @@ pub mod controller;
 pub mod forge;
 pub mod model;
 pub mod reconcile;
+pub mod security;

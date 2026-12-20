@@ -9,7 +9,7 @@ tested bash launchers.
 Every `poll_interval_s` (15 s by default):
 
 1. **Observe.** List the worker units (`systemctl`), every runner registration (all pages
-   of the GitHub API) and the labels of every queued job.
+   of the GitHub API), queued and in-progress jobs, and VM host-memory telemetry.
 2. **Plan** (`src/reconcile.rs`, a pure function).
 3. **Act**, one action at a time, and log the outcome.
 
@@ -17,7 +17,7 @@ Every `poll_interval_s` (15 s by default):
 |---|---|
 | Queued jobs for a pool's label exceed its starting + idle workers | Register and launch, within the pool's `max` and the host `budget` |
 | Worker's runner not online `register_s` after the unit started | Stop it, delete its registration |
-| Worker older than `max_job_s`, busy or not | Stop it (job time limit), delete its registration when GitHub allows |
+| A job exceeds explicitly enabled `max_job_s` | Force stop only if `force_max_job = true`; duration starts at GitHub `started_at` |
 | Idle workers above `min_idle`, no demand for `scale_in_idle_s` | Delete the registration first; stop the worker only if that worked |
 | Registration of ours with no worker | Delete it (unless busy; then later) |
 | Failed unit of ours | Clear the record |
@@ -50,6 +50,10 @@ Safety rules:
 
 A second job source (QuorumGit) implements `Forge`; another worker backend implements
 `Backend`. Reconciliation does not change.
+
+Budgets and singleton locks are **host-local**. Multiple hosts must use distinct routing
+labels/capabilities unless an external fleet allocator coordinates global demand and capacity.
+No fleet-wide cap is provided by this controller.
 
 ## Build and test
 

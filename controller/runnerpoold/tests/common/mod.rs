@@ -13,7 +13,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use runnerpoold::backend::Backend;
+use runnerpoold::backend::{Backend, VmMemorySnapshot};
 use runnerpoold::config::Config;
 use runnerpoold::controller::{Clock, Controller};
 use runnerpoold::forge::GitHub;
@@ -49,6 +49,7 @@ pub struct FakeJob {
     pub status: String,
     pub labels: Vec<String>,
     pub runner: Option<String>,
+    pub started_at: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -126,7 +127,7 @@ async fn list_jobs(
         .jobs
         .iter()
         .filter(|j| j.run_id == run)
-        .map(|j| json!({"id": j.id, "status": j.status, "labels": j.labels}))
+        .map(|j| json!({"id": j.id, "status": j.status, "labels": j.labels, "runner_name": j.runner, "started_at": j.started_at}))
         .collect();
     let (total, items) = page(&jobs, &q);
     Json(json!({"total_count": total, "jobs": items})).into_response()
@@ -138,7 +139,7 @@ async fn register(State(h): State<FakeGitHub>, Json(body): Json<Value>) -> Respo
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let name = body["name"].as_str().unwrap().to_string();
-    assert_eq!(body["labels"], json!([body["labels"][0]]), "workers carry exactly one label");
+    assert_eq!(body["labels"].as_array().unwrap().len(), 1, "registration has one custom routing label");
     if hub.runners.iter().any(|r| r.name == name) {
         return StatusCode::CONFLICT.into_response();
     }
@@ -196,6 +197,7 @@ impl FakeGitHub {
             status: "queued".into(),
             labels: labels.iter().map(|s| s.to_string()).collect(),
             runner: None,
+            started_at: None,
         });
         id
     }
@@ -221,10 +223,15 @@ impl FakeGitHub {
 
     /// GitHub hands the oldest queued job with `label` to `name`.
     pub fn assign(&self, name: &str, label: &str) {
+        self.assign_at(name, label, T0);
+    }
+
+    pub fn assign_at(&self, name: &str, label: &str, now: u64) {
         let mut h = self.hub();
         let j = h.jobs.iter_mut().find(|j| j.status == "queued" && j.labels == [label]).expect("a queued job");
         j.status = "in_progress".into();
         j.runner = Some(name.into());
+        j.started_at = Some(chrono::DateTime::from_timestamp(now as i64, 0).unwrap().to_rfc3339());
         let r = h.runners.iter_mut().find(|r| r.name == name).expect("registered");
         r.busy = true;
     }
@@ -245,6 +252,7 @@ pub struct HostState {
     /// Secrets handed to launches, by worker name.
     pub secrets: HashMap<String, String>,
     pub stops: Vec<String>,
+    pub vm_memory: Option<VmMemorySnapshot>,
 }
 
 #[derive(Clone)]
@@ -255,7 +263,11 @@ pub struct SimHost {
 
 impl SimHost {
     pub fn new(clock: ManualClock) -> Self {
-        SimHost { state: Arc::new(Mutex::new(HostState::default())), clock }
+        let state = HostState {
+            vm_memory: Some(VmMemorySnapshot { linux_available_bytes: 32 * 1024 * 1024 * 1024, ..Default::default() }),
+            ..HostState::default()
+        };
+        SimHost { state: Arc::new(Mutex::new(state)), clock }
     }
     pub fn st(&self) -> std::sync::MutexGuard<'_, HostState> {
         self.state.lock().unwrap()
@@ -282,7 +294,7 @@ impl Backend for SimHost {
         }
         Ok(s.units.clone())
     }
-    async fn launch(&self, kind: Kind, name: &WorkerName, jit: &Secret) -> Result<()> {
+    async fn launch(&self, kind: Kind, name: &WorkerName, jit: &Secret, _cpus: u32, _memory_mib: u64) -> Result<()> {
         let now = self.clock.now();
         let mut s = self.st();
         assert_eq!(kind, name.kind);
@@ -303,6 +315,9 @@ impl Backend for SimHost {
         self.st().units.retain(|u| !(u.name == *name && u.state == UnitState::Failed));
         Ok(())
     }
+    async fn vm_memory_snapshot(&self) -> Result<Option<VmMemorySnapshot>> {
+        Ok(self.st().vm_memory.clone())
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -319,14 +334,15 @@ api_url = "{api_url}"
 [budget]
 cpus = 6
 memory_mib = 12288
+memory_reserve_mib = 4096
 [timeouts]
 register_s = 300
-max_job_s = 3600
 scale_in_idle_s = 300
 [[pool]]
 name = "ct"
 kind = "container"
 label = "{LABEL}"
+capabilities = ["self-hosted", "linux", "x64"]
 max = 2
 cpus = 3
 memory_mib = 5120
