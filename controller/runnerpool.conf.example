@@ -2,6 +2,8 @@
 # repository and the dedicated label are set here, not in the code.
 REPO=owner/repo
 LABEL=runnerpool-exp
+# Additional labels attached to runners created by the Bash launcher.
+RUNNER_CAPABILITIES="self-hosted linux x64"
 MAX=4
 # MicroVM workers (optional; defaults shown)
 #LABEL_VM=runnerpool-vm

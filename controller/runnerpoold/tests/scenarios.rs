@@ -55,6 +55,18 @@ async fn the_jit_config_reaches_the_launcher_and_nothing_else() {
 }
 
 #[tokio::test]
+async fn jit_registration_contains_pool_label_and_all_configured_capabilities() {
+    let w = World::new().await;
+    let mut c = w.controller("");
+    w.gh.queue(&["self-hosted", "linux", "x64", LABEL]);
+    let p = c.tick().await;
+    assert_eq!(launches(&p), 1);
+    let registrations = w.gh.hub().registration_labels.clone();
+    assert_eq!(registrations.len(), 1);
+    assert_eq!(registrations[0].1, [LABEL, "self-hosted", "linux", "x64"]);
+}
+
+#[tokio::test]
 async fn pool_max_counts_workers_the_controller_does_not_own() {
     let w = World::new().await;
     let mut c = w.controller("");

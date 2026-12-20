@@ -30,6 +30,10 @@ pub struct Config {
     /// Directory for one-time JIT files handed to the launcher (root-only).
     #[serde(default = "default_secret_dir")]
     pub secret_dir: PathBuf,
+    /// Query Windows free RAM with powershell.exe as an additional VM admission constraint.
+    /// Off by default because WSL interop may be disabled; Linux MemAvailable is still used.
+    #[serde(default)]
+    pub windows_memory_telemetry: bool,
     pub budget: Budget,
     #[serde(default)]
     pub timeouts: Timeouts,
@@ -209,6 +213,10 @@ impl Config {
         self.pools.iter().find(|p| p.name == name)
     }
 
+    pub fn registration_labels(&self, pool: &Pool) -> Vec<String> {
+        std::iter::once(&pool.label).chain(pool.capabilities.iter()).cloned().collect()
+    }
+
     pub fn job_matches(&self, pool: &Pool, job_labels: &[String]) -> bool {
         !job_labels.is_empty()
             && job_labels.iter().any(|label| label.eq_ignore_ascii_case(&pool.label))
@@ -254,10 +262,13 @@ memory_mib = 5120
     fn parses_example_and_defaults() {
         let c = Config::parse(OK).unwrap();
         assert_eq!(c.poll_interval_s, 15);
+        assert!(!c.windows_memory_telemetry, "Windows telemetry is opt-in");
         assert_eq!(c.timeouts.register_s, 300);
         assert_eq!(c.pools[0].kind, Kind::Container);
         let ex = include_str!("../runnerpoold.toml.example");
         Config::parse(ex).expect("example config parses");
+        let windows = OK.replace("[budget]", "windows_memory_telemetry = true\n[budget]");
+        assert!(Config::parse(&windows).unwrap().windows_memory_telemetry);
     }
 
     #[test]
@@ -270,6 +281,12 @@ memory_mib = 5120
         assert!(!c.job_matches(p, &v(&["self-hosted", "linux", "x64"])));
         assert!(!c.job_matches(p, &v(&["self-hosted", "linux", "x64", "runnerpool-exp", "gpu"])));
         assert!(!c.job_matches(p, &v(&[])));
+    }
+
+    #[test]
+    fn registration_labels_include_custom_label_and_every_configured_capability() {
+        let c = Config::parse(OK).unwrap();
+        assert_eq!(c.registration_labels(&c.pools[0]), ["runnerpool-exp", "self-hosted", "linux", "x64"]);
     }
 
     #[test]

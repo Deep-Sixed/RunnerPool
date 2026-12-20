@@ -63,7 +63,7 @@ impl Memory {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     /// Register a runner and start a worker for it.
-    Launch { pool: String, kind: Kind, label: String, name: WorkerName },
+    Launch { pool: String, kind: Kind, name: WorkerName },
     /// Stop a worker (timeout), then delete its registration unless GitHub says it is busy.
     Stop { name: WorkerName, runner_id: Option<u64>, reason: Reason },
     /// Scale in: delete the idle worker's registration first, and stop it only if that worked.
@@ -356,12 +356,7 @@ pub fn plan(cfg: &Config, obs: &Observation, mem: &mut Memory) -> Plan {
                 }
                 for _ in 0..allowed {
                     let name = WorkerName::new(pool.kind, &cfg.instance, &pool.name, &new_id());
-                    p.actions.push(Action::Launch {
-                        pool: pool.name.clone(),
-                        kind: pool.kind,
-                        label: pool.label.clone(),
-                        name,
-                    });
+                    p.actions.push(Action::Launch { pool: pool.name.clone(), kind: pool.kind, name });
                     *used += 1;
                     cpus_used += pool.cpus as u64;
                     mem_used += pool.memory_mib;

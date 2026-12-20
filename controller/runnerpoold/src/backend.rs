@@ -44,6 +44,7 @@ impl VmMemorySnapshot {
 pub struct Systemd {
     pub launcher: PathBuf,
     pub secret_dir: PathBuf,
+    pub windows_memory_telemetry: bool,
 }
 
 /// Longest a launcher or systemctl call may take; the container launcher waits up to 30 s for
@@ -187,11 +188,7 @@ impl Backend for Systemd {
     async fn vm_memory_snapshot(&self) -> Result<Option<VmMemorySnapshot>> {
         let meminfo = tokio::fs::read_to_string("/proc/meminfo").await.context("read /proc/meminfo")?;
         let linux_available_bytes = parse_mem_available(&meminfo)?;
-        let os_release = tokio::fs::read_to_string("/proc/sys/kernel/osrelease")
-            .await
-            .context("read kernel release for WSL detection")?
-            .to_ascii_lowercase();
-        let windows_available_bytes = if os_release.contains("microsoft") {
+        let windows_available_bytes = if self.windows_memory_telemetry {
             let output = tokio::time::timeout(
                 Duration::from_secs(5),
                 Command::new("powershell.exe")
@@ -290,6 +287,18 @@ mod tests {
         assert_eq!(s.available_bytes(), 4);
         assert_eq!(parse_mem_available("MemTotal: 2000 kB\nMemAvailable: 256 kB\n").unwrap(), 262_144);
         assert!(parse_mem_available("MemFree: 100 kB\n").is_err());
+    }
+
+    #[tokio::test]
+    async fn disabled_windows_telemetry_uses_linux_memory_only() {
+        let backend = Systemd {
+            launcher: "/bin/true".into(),
+            secret_dir: "/tmp/runnerpool-test-secrets".into(),
+            windows_memory_telemetry: false,
+        };
+        let snapshot = backend.vm_memory_snapshot().await.unwrap().unwrap();
+        assert!(snapshot.linux_available_bytes > 0);
+        assert_eq!(snapshot.windows_available_bytes, None);
     }
 
     #[test]

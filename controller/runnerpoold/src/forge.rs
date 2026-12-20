@@ -45,8 +45,8 @@ pub trait Forge {
     /// The labels of every queued job, across all queued and in-progress workflow runs.
     /// All queued and in-progress jobs across all pages, or an error.
     async fn jobs(&self) -> ForgeResult<Vec<ForgeJob>>;
-    /// Registers a one-time runner named `name` carrying only `label`.
-    async fn register(&self, name: &str, label: &str) -> ForgeResult<Jit>;
+    /// Registers a one-time runner named `name` with its complete configured label set.
+    async fn register(&self, name: &str, labels: &[String]) -> ForgeResult<Jit>;
     /// Deletes a registration. A busy runner is refused with [`ForgeError::Busy`].
     async fn delete_runner(&self, id: u64) -> ForgeResult<Deleted>;
 }
@@ -190,9 +190,9 @@ impl Forge for GitHub {
         Ok(jobs_out)
     }
 
-    async fn register(&self, name: &str, label: &str) -> ForgeResult<Jit> {
+    async fn register(&self, name: &str, labels: &[String]) -> ForgeResult<Jit> {
         let body = serde_json::json!({
-            "name": name, "runner_group_id": 1, "labels": [label], "work_folder": "_work"
+            "name": name, "runner_group_id": 1, "labels": labels, "work_folder": "_work"
         });
         let path = "/actions/runners/generate-jitconfig";
         let resp = self.req(reqwest::Method::POST, path).json(&body).send().await.map_err(|e| unavailable(path, e))?;

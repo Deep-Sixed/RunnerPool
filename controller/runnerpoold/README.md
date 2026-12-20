@@ -55,6 +55,16 @@ Budgets and singleton locks are **host-local**. Multiple hosts must use distinct
 labels/capabilities unless an external fleet allocator coordinates global demand and capacity.
 No fleet-wide cap is provided by this controller.
 
+Each pool registers its custom `label` plus every entry in `capabilities` with GitHub. Demand
+matching uses that same configured set, so a job requesting `self-hosted`, `linux`, `x64`, and
+the pool label can only be counted when the worker is registered with all four. The Bash
+launcher uses `RUNNER_CAPABILITIES` (default `self-hosted linux x64`) for its direct spawn paths.
+
+VM admission always reads Linux `MemAvailable`. Windows free-memory telemetry is optional and
+disabled by default with `windows_memory_telemetry = false`; enable it only where
+`powershell.exe` interop is deliberately available. With WSL interop disabled, Linux telemetry
+remains the admission source and reflects the WSL VM memory limit.
+
 ## Build and test
 
 ```bash

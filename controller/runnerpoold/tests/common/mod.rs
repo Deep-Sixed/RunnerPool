@@ -66,6 +66,8 @@ pub struct Hub {
     pub busy_on_delete: Vec<String>,
     /// Every mutating call: "POST name" / "DELETE id".
     pub writes: Vec<String>,
+    /// Exact label vectors sent to the JIT registration endpoint.
+    pub registration_labels: Vec<(String, Vec<String>)>,
 }
 
 #[derive(Clone)]
@@ -139,12 +141,14 @@ async fn register(State(h): State<FakeGitHub>, Json(body): Json<Value>) -> Respo
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let name = body["name"].as_str().unwrap().to_string();
-    assert_eq!(body["labels"].as_array().unwrap().len(), 1, "registration has one custom routing label");
+    let labels = body["labels"].as_array().expect("registration labels are an array");
+    let labels = labels.iter().map(|label| label.as_str().expect("label is a string").to_string()).collect();
     if hub.runners.iter().any(|r| r.name == name) {
         return StatusCode::CONFLICT.into_response();
     }
     hub.next_id += 1;
     let id = 1000 + hub.next_id;
+    hub.registration_labels.push((name.clone(), labels));
     hub.runners.push(GhRunner { id, name: name.clone(), status: "offline".into(), busy: false });
     hub.writes.push(format!("POST {name}"));
     Json(json!({"runner": {"id": id, "name": name}, "encoded_jit_config": format!("JIT-SECRET-{name}")}))

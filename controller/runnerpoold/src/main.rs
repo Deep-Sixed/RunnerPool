@@ -39,7 +39,11 @@ enum Cmd {
 fn controller(cfg: Config) -> Result<Controller<GitHub, Systemd, SystemClock>> {
     let token = read_root_secret(&cfg.token_file)?;
     let forge = GitHub::new(&cfg.api_url, &cfg.repo, Secret::new(token))?;
-    let backend = Systemd { launcher: cfg.launcher.clone(), secret_dir: cfg.secret_dir.clone() };
+    let backend = Systemd {
+        launcher: cfg.launcher.clone(),
+        secret_dir: cfg.secret_dir.clone(),
+        windows_memory_telemetry: cfg.windows_memory_telemetry,
+    };
     Ok(Controller::new(cfg, forge, backend, SystemClock))
 }
 
@@ -58,8 +62,14 @@ async fn main() -> Result<()> {
             println!("{} ok: instance {}, {} pool(s)", cli.config.display(), cfg.instance, cfg.pools.len());
         }
         Cmd::Once { apply } => {
-            let _instance_lock = lock_instance(std::path::Path::new("/run/lock"), &cfg.instance)?;
-            let _host_lock = lock_host_launcher(std::path::Path::new("/run/lock"))?;
+            let _locks = if apply {
+                Some((
+                    lock_instance(std::path::Path::new("/run/lock"), &cfg.instance)?,
+                    lock_host_launcher(std::path::Path::new("/run/lock"))?,
+                ))
+            } else {
+                None
+            };
             let mut c = controller(cfg)?;
             c.dry_run = !apply;
             let pass = c.tick().await;
@@ -90,8 +100,14 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Run { dry_run } => {
-            let _instance_lock = lock_instance(std::path::Path::new("/run/lock"), &cfg.instance)?;
-            let _host_lock = lock_host_launcher(std::path::Path::new("/run/lock"))?;
+            let _locks = if dry_run {
+                None
+            } else {
+                Some((
+                    lock_instance(std::path::Path::new("/run/lock"), &cfg.instance)?,
+                    lock_host_launcher(std::path::Path::new("/run/lock"))?,
+                ))
+            };
             let mut c = controller(cfg)?;
             c.dry_run = dry_run;
             let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;

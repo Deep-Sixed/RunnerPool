@@ -10,6 +10,9 @@ repo = "OWNER/REPO"
 #poll_interval_s = 15
 #launcher = "/usr/local/sbin/runnerpool"
 #secret_dir = "/run/runnerpool"
+# Query Windows free RAM in addition to Linux MemAvailable for VM admission. Leave false when
+# WSL interop is disabled; Linux MemAvailable reflects the WSL VM memory limit.
+#windows_memory_telemetry = false
 
 # Shared by every pool and by workers this controller does not own. Matches the existing
 # caps: 6 CPUs and 12 GiB for each of the container and microVM pools on P70.

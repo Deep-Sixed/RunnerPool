@@ -157,9 +157,11 @@ impl<F: Forge, B: Backend, C: Clock> Controller<F, B, C> {
                 Err(ForgeError::Busy) => Outcome::Skipped("runner took a job; kept".into()),
                 Err(e) => Outcome::Failed(e.to_string()),
             },
-            Action::Launch { pool, kind, label, name } => {
+            Action::Launch { pool, kind, name } => {
                 let now = self.clock.now();
-                let jit = match self.forge.register(&name.full, label).await {
+                let registration_labels =
+                    self.cfg.registration_labels(self.cfg.pool(pool).expect("planned pool exists"));
+                let jit = match self.forge.register(&name.full, &registration_labels).await {
                     Ok(j) => j,
                     Err(e) => {
                         self.memory.launch_failed(pool, now);
