@@ -17,6 +17,56 @@ Here, **elastic** means the controller adds disposable workers when queued deman
 available capacity and retires them after the configured idle timeout, within concurrency and
 resource limits.
 
+## Lightweight architecture constraint
+
+RunnerPool must remain a lightweight, resource-efficient control plane for elastic, isolated,
+self-hosted GitHub Actions runner pools. It manages compute resources; it must not become a
+significant consumer of them. This is a permanent constraint; [AGENTS.md](AGENTS.md) carries
+it for coding agents.
+
+| Component | Direction |
+|---|---|
+| Controller | One compiled Rust binary |
+| Configuration | One simple TOML file |
+| State | Minimal local state; no external database |
+| Scheduling | Driven by the GitHub Actions queue |
+| Container isolation | Podman |
+| MicroVM isolation | Firecracker, optional |
+| Resource management | CPU, memory and worker admission limits |
+| Service management | Native systemd |
+| Observability | Structured logs through journald |
+| Dependencies | The absolute minimum |
+| Management UI | None |
+| Network services | No listening ports |
+
+Not part of RunnerPool: Kubernetes or Kubernetes-style abstractions; Redis, PostgreSQL or
+message brokers; web dashboards; additional daemons or background services; distributed
+scheduling or consensus; mandatory monitoring infrastructure; plugin frameworks or other
+abstraction layers without a concrete need.
+
+- Reuse existing host infrastructure wherever possible.
+- Prioritize correctness, security, predictable resource use, operational simplicity and
+  maintainability over new features.
+- Any architectural addition must show a concrete operational requirement and justify its
+  resource and maintenance cost. Significant scope expansion needs explicit owner approval.
+- The controller should use negligible resources when idle and leave the most CPU and memory
+  for CI workloads, but never at the expense of security, isolation or lifecycle correctness.
+
+Resource targets for the controller:
+
+| Metric | Target | Measured |
+|---|---|---|
+| Idle memory (RSS) | under 20 MiB | 7.5 MiB, local dry run |
+| Average idle CPU | under 0.5 % of one logical core | about 0.02 %, local dry run |
+| Release binary size | under 10 MiB | 7.6 MiB |
+| Additional persistent daemons | 0 | 0 (`runnerpoold` itself only) |
+| Listening network ports | 0 | 0 |
+| External database dependencies | 0 | 0 |
+
+The idle figures come from a 3-minute `run --dry-run` of the release build (commit `ea50e89`)
+against a stub GitHub API in a container without systemd, so they are indicative only; they
+still need measuring on the target host.
+
 ## Investigation tracks
 
 | # | Track | State |
