@@ -5,7 +5,7 @@
 # Workers without it, such as ones from `runnerpool spawn`, are counted but never touched.
 instance = "p70a"
 repo = "OWNER/REPO"
-#token_file = "/etc/runnerpool/github.token"
+#token_file = "/etc/runnerpool/github.token"   # root-owned, 0400 or 0600
 #api_url = "https://api.github.com"
 #poll_interval_s = 15
 #launcher = "/usr/local/sbin/runnerpool"

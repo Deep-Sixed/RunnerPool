@@ -32,8 +32,10 @@ fn validate_metadata(metadata: &std::fs::Metadata, expected_uid: u32) -> Result<
     if metadata.uid() != expected_uid {
         bail!("credential file must be owned by uid {expected_uid}");
     }
-    if metadata.mode() & 0o777 != 0o600 {
-        bail!("credential file must have mode 0600");
+    // Owner-readable, nothing for group or others: 0400 (the bash launcher's token) or 0600.
+    let mode = metadata.mode() & 0o777;
+    if mode & 0o077 != 0 || mode & 0o400 == 0 {
+        bail!("credential file must be owner-readable with no group or other access (0400 or 0600), not {mode:o}");
     }
     Ok(())
 }
@@ -98,8 +100,13 @@ mod tests {
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(validate_metadata(&std::fs::metadata(&file).unwrap(), owner).is_ok());
         assert!(validate_metadata(&std::fs::metadata(&file).unwrap(), owner.wrapping_add(1)).is_err());
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(validate_metadata(&std::fs::metadata(&file).unwrap(), owner).is_err());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(validate_metadata(&std::fs::metadata(&file).unwrap(), owner).is_ok(), "0400 is accepted");
+        for bad in [0o644, 0o640, 0o604, 0o200, 0o000] {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(bad)).unwrap();
+            assert!(validate_metadata(&std::fs::metadata(&file).unwrap(), owner).is_err(), "mode {bad:o}");
+        }
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&file, &link).unwrap();
         assert!(read_root_secret(&link).is_err());
