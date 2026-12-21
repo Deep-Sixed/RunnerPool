@@ -88,8 +88,11 @@ pub struct Pool {
     pub kind: Kind,
     /// Unique custom routing label assigned to this pool's runners.
     pub label: String,
-    /// Additional labels that workers in this pool actually satisfy.
-    #[serde(default = "default_runner_capabilities")]
+    /// Extra labels registered on this pool's runners and accepted in demand matching.
+    /// Empty by default: a runner with only its custom label cannot be reached by a workflow
+    /// that asks for `self-hosted`, `linux` or `x64` alone. Opt in per pool only after checking
+    /// that no workflow outside the pool asks for a subset of these labels.
+    #[serde(default)]
     pub capabilities: Vec<String>,
     /// Most workers of this kind at once, counting workers this controller does not own.
     pub max: u32,
@@ -124,9 +127,6 @@ fn default_scale_in() -> u64 {
 }
 fn default_memory_reserve() -> u64 {
     4096
-}
-fn default_runner_capabilities() -> Vec<String> {
-    vec!["self-hosted".into(), "linux".into(), "x64".into()]
 }
 
 fn short_name(s: &str, max_tail: usize) -> bool {
@@ -281,6 +281,18 @@ memory_mib = 5120
         assert!(!c.job_matches(p, &v(&["self-hosted", "linux", "x64"])));
         assert!(!c.job_matches(p, &v(&["self-hosted", "linux", "x64", "runnerpool-exp", "gpu"])));
         assert!(!c.job_matches(p, &v(&[])));
+    }
+
+    #[test]
+    fn capabilities_are_opt_in() {
+        let bare = OK.replace("capabilities = [\"self-hosted\", \"linux\", \"x64\"]\n", "");
+        let c = Config::parse(&bare).unwrap();
+        let p = &c.pools[0];
+        assert!(p.capabilities.is_empty(), "no extra labels unless configured");
+        assert_eq!(c.registration_labels(p), ["runnerpool-exp"]);
+        let v = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(c.job_matches(p, &v(&["runnerpool-exp"])));
+        assert!(!c.job_matches(p, &v(&["self-hosted", "runnerpool-exp"])), "not registered, so not demand");
     }
 
     #[test]

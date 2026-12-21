@@ -67,6 +67,22 @@ async fn jit_registration_contains_pool_label_and_all_configured_capabilities() 
 }
 
 #[tokio::test]
+async fn a_pool_without_capabilities_registers_only_its_label() {
+    let w = World::new().await;
+    let mut c = w.controller(
+        "[[pool]]\nname = \"bare\"\nkind = \"container\"\nlabel = \"runnerpool-bare\"\nmax = 1\ncpus = 1\nmemory_mib = 1024\n",
+    );
+    // A job that also asks for default labels cannot use a bare worker: not demand.
+    w.gh.queue(&["self-hosted", "linux", "x64", "runnerpool-bare"]);
+    assert_eq!(launches(&c.tick().await), 0);
+    w.gh.queue(&["runnerpool-bare"]);
+    assert_eq!(launches(&c.tick().await), 1);
+    let registrations = w.gh.hub().registration_labels.clone();
+    assert_eq!(registrations.len(), 1);
+    assert_eq!(registrations[0].1, ["runnerpool-bare"]);
+}
+
+#[tokio::test]
 async fn pool_max_counts_workers_the_controller_does_not_own() {
     let w = World::new().await;
     let mut c = w.controller("");

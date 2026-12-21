@@ -31,8 +31,9 @@
 #                               lifecycle (provisioning, exits, cleanup) and a residue check
 #
 # Repository-independent: REPO and LABEL come from /etc/runnerpool/runnerpool.conf.
-# Workers carry LABEL plus RUNNER_CAPABILITIES (default: self-hosted/linux/x64), so workflows
-# must ask for LABEL and each requested capability. The token (/etc/runnerpool/github.token, root 0400) is
+# Workers carry LABEL plus RUNNER_CAPABILITIES (default: none), so only workflows that ask
+# for LABEL can reach them. Extra labels are opt-in: a workflow asking only for a subset of
+# them (e.g. self-hosted) could otherwise be given an experimental worker. The token (/etc/runnerpool/github.token, root 0400) is
 # used only for runner registration and read-only job queries; it is never printed.
 # Events (spawn, online, exit, cleanup) go to /var/log/runnerpool/events.log.
 set -euo pipefail
@@ -40,7 +41,7 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 CONF=/etc/runnerpool/runnerpool.conf
 [ -r "$CONF" ] && . "$CONF"
 : "${REPO:?set REPO=owner/name in $CONF}"; : "${LABEL:=runnerpool-exp}"; : "${MAX:=4}"
-: "${RUNNER_CAPABILITIES:=self-hosted linux x64}"
+: "${RUNNER_CAPABILITIES:=}"
 # MicroVM workers (Phase 1E): their own label, so container benchmarks never hand jobs to VMs.
 : "${LABEL_VM:=runnerpool-vm}"; : "${VM_MAX:=2}"; : "${VM_VCPU:=3}"; : "${VM_MEM:=4096}"; : "${VM_SCRATCH:=20}"
 # VM_TRIM_MB: guest drops clean page cache above this many MiB (0 = off); see runnerpool-fc-runner.

@@ -58,7 +58,13 @@ No fleet-wide cap is provided by this controller.
 Each pool registers its custom `label` plus every entry in `capabilities` with GitHub. Demand
 matching uses that same configured set, so a job requesting `self-hosted`, `linux`, `x64`, and
 the pool label can only be counted when the worker is registered with all four. The Bash
-launcher uses `RUNNER_CAPABILITIES` (default `self-hosted linux x64`) for its direct spawn paths.
+launcher uses `RUNNER_CAPABILITIES` for its direct spawn paths.
+
+`capabilities` and `RUNNER_CAPABILITIES` are empty by default, so a worker carries only its
+pool label and only workflows that ask for that label can reach it. GitHub gives a job to any
+runner carrying every label the job asks for, so with `self-hosted` registered a workflow asking
+only for `self-hosted` could land on an experimental worker. Add extra labels to a pool only
+after checking that no workflow outside the pool asks for a subset of them.
 
 VM admission always reads Linux `MemAvailable`. Windows free-memory telemetry is optional and
 disabled by default with `windows_memory_telemetry = false`; enable it only where
