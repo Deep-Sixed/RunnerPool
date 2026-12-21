@@ -19,8 +19,9 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::backend::VmMemorySnapshot;
 use crate::config::{Config, Pool};
-use crate::forge::job_matches;
+use crate::forge::ForgeJob;
 use crate::model::{GhRunner, Kind, Unit, UnitState, WorkerName, new_id};
 
 /// One pass's view of the world. `None` means unknown (the read failed or was incomplete).
@@ -29,8 +30,10 @@ pub struct Observation {
     pub now: u64,
     pub units: Option<Vec<Unit>>,
     pub runners: Option<Vec<GhRunner>>,
-    /// Label sets of the queued jobs.
-    pub queued: Option<Vec<Vec<String>>>,
+    /// Complete queued and in-progress jobs.
+    pub jobs: Option<Vec<ForgeJob>>,
+    /// Host telemetry required for VM admission. None means unknown and fails closed.
+    pub vm_memory: Option<VmMemorySnapshot>,
 }
 
 /// What the controller remembers between passes. Losing it (a restart) only delays
@@ -60,7 +63,7 @@ impl Memory {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     /// Register a runner and start a worker for it.
-    Launch { pool: String, kind: Kind, label: String, name: WorkerName },
+    Launch { pool: String, kind: Kind, name: WorkerName },
     /// Stop a worker (timeout), then delete its registration unless GitHub says it is busy.
     Stop { name: WorkerName, runner_id: Option<u64>, reason: Reason },
     /// Scale in: delete the idle worker's registration first, and stop it only if that worked.
@@ -194,7 +197,6 @@ pub fn plan(cfg: &Config, obs: &Observation, mem: &mut Memory) -> Plan {
             _ => Phase::Starting,
         };
         let reason = match phase {
-            Phase::Busy | Phase::Idle if age >= t.max_job_s => Some(Reason::MaxJobTime),
             Phase::Starting if age >= t.register_s => {
                 Some(if runner.is_some() { Reason::WentOffline } else { Reason::NeverOnline })
             }
@@ -222,11 +224,47 @@ pub fn plan(cfg: &Config, obs: &Observation, mem: &mut Memory) -> Plan {
         }
     }
 
+    // Dynamic VM memory starts from host availability, then subtracts only each live VM's
+    // expected growth above current cgroup use (current use is already reflected in MemAvailable).
+    let mut vm_memory_remaining = obs.vm_memory.as_ref().map(|memory| {
+        let reserve = cfg.budget.memory_reserve_mib.saturating_mul(1024 * 1024);
+        let expected: u64 = live
+            .iter()
+            .filter(|u| u.name.kind == Kind::Vm)
+            .map(|u| {
+                u.name
+                    .owned_pool(&cfg.instance)
+                    .and_then(|name| cfg.pool(name))
+                    .filter(|p| p.kind == Kind::Vm)
+                    .map(|p| p.memory_mib)
+                    .unwrap_or_else(|| cfg.foreign_size(Kind::Vm).1)
+            })
+            .fold(0u64, u64::saturating_add)
+            .saturating_mul(1024 * 1024);
+        let live_vm_count = live.iter().filter(|u| u.name.kind == Kind::Vm).count();
+        let foreign_mib = cfg.foreign_size(Kind::Vm).1;
+        let extra_cgroup_commitment = (memory.cgroup_count.saturating_sub(live_vm_count) as u64)
+            .saturating_mul(foreign_mib)
+            .saturating_mul(1024 * 1024);
+        let expected = expected.saturating_add(extra_cgroup_commitment);
+        memory
+            .available_bytes()
+            .saturating_sub(reserve)
+            .saturating_sub(expected.saturating_sub(memory.cgroup_used_bytes))
+    });
+
     // Per pool: grow to demand, or shrink after a quiet period.
     for pool in &cfg.pools {
         let mine: Vec<&Worker> = workers.iter().filter(|w| w.pool.is_some_and(|pl| pl.name == pool.name)).collect();
         let count = |ph: Phase| mine.iter().filter(|w| w.phase == ph).count() as u32;
-        let queued = obs.queued.as_ref().map(|q| q.iter().filter(|l| job_matches(l, &pool.label)).count() as u32);
+        let pool_jobs: Vec<&ForgeJob> = obs
+            .jobs
+            .as_ref()
+            .map(|jobs| jobs.iter().filter(|j| cfg.job_matches(pool, &j.labels)).collect())
+            .unwrap_or_default();
+        let queued = obs.jobs.as_ref().map(|jobs| {
+            jobs.iter().filter(|j| j.status == "queued" && cfg.job_matches(pool, &j.labels)).count() as u32
+        });
         let mut st = PoolStatus {
             pool: pool.name.clone(),
             queued,
@@ -245,6 +283,34 @@ pub fn plan(cfg: &Config, obs: &Observation, mem: &mut Memory) -> Plan {
         if queued > 0 || st.busy > 0 {
             mem.last_demand.insert(pool.name.clone(), now);
         }
+        // Max-job duration is measured from the actual GitHub job start, not worker boot.
+        if t.force_max_job {
+            if let Some(max_job_s) = t.max_job_s {
+                for job in pool_jobs.iter().filter(|j| j.status == "in_progress") {
+                    if let (Some(name), Some(started_at)) = (&job.runner_name, job.started_at) {
+                        let elapsed = now.saturating_sub(started_at.timestamp().max(0) as u64);
+                        if elapsed >= max_job_s {
+                            if let Some(worker) =
+                                mine.iter().find(|w| w.unit.name.full == *name && w.phase == Phase::Busy)
+                            {
+                                if !p
+                                    .actions
+                                    .iter()
+                                    .any(|a| matches!(a, Action::Stop { name: n, .. } if n == &worker.unit.name))
+                                {
+                                    p.actions.push(Action::Stop {
+                                        name: worker.unit.name.clone(),
+                                        runner_id: worker.runner.map(|r| r.id),
+                                        reason: Reason::MaxJobTime,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let want = queued + pool.min_idle;
         let supply = st.starting + st.idle;
         if want > supply {
@@ -269,19 +335,33 @@ pub fn plan(cfg: &Config, obs: &Observation, mem: &mut Memory) -> Plan {
                         cfg.budget.memory_mib
                     ));
                 }
-                for _ in 0..n {
+                let mut allowed = n;
+                if pool.kind == Kind::Vm && n > 0 {
+                    if let Some(memory) = &obs.vm_memory {
+                        let commitment = pool.memory_mib.saturating_mul(1024 * 1024);
+                        let safe = vm_memory_remaining.unwrap_or_default();
+                        let mem_room = safe.checked_div(commitment).unwrap_or(0).min(u32::MAX as u64) as u32;
+                        allowed = allowed.min(mem_room);
+                        if allowed < n {
+                            p.notes.push(format!("pool {}: VM memory admission allows {allowed} of {n} starts (available={}MiB reserve={}MiB remaining_commitment={}MiB next_commitment={}MiB)", pool.name, memory.available_bytes() / (1024 * 1024), cfg.budget.memory_reserve_mib, safe / (1024 * 1024), commitment / (1024 * 1024)));
+                        }
+                        vm_memory_remaining = Some(safe.saturating_sub((allowed as u64).saturating_mul(commitment)));
+                    } else {
+                        allowed = 0;
+                        p.notes.push(format!(
+                            "pool {}: VM memory telemetry unavailable; deferring provisioning",
+                            pool.name
+                        ));
+                    }
+                }
+                for _ in 0..allowed {
                     let name = WorkerName::new(pool.kind, &cfg.instance, &pool.name, &new_id());
-                    p.actions.push(Action::Launch {
-                        pool: pool.name.clone(),
-                        kind: pool.kind,
-                        label: pool.label.clone(),
-                        name,
-                    });
+                    p.actions.push(Action::Launch { pool: pool.name.clone(), kind: pool.kind, name });
                     *used += 1;
                     cpus_used += pool.cpus as u64;
                     mem_used += pool.memory_mib;
                 }
-                st.launch = n;
+                st.launch = allowed;
             }
         } else if supply > want && st.idle > 0 {
             let quiet = now.saturating_sub(mem.last_demand[&pool.name]);

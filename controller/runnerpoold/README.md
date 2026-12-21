@@ -9,7 +9,7 @@ tested bash launchers.
 Every `poll_interval_s` (15 s by default):
 
 1. **Observe.** List the worker units (`systemctl`), every runner registration (all pages
-   of the GitHub API) and the labels of every queued job.
+   of the GitHub API), queued and in-progress jobs, and VM host-memory telemetry.
 2. **Plan** (`src/reconcile.rs`, a pure function).
 3. **Act**, one action at a time, and log the outcome.
 
@@ -17,7 +17,7 @@ Every `poll_interval_s` (15 s by default):
 |---|---|
 | Queued jobs for a pool's label exceed its starting + idle workers | Register and launch, within the pool's `max` and the host `budget` |
 | Worker's runner not online `register_s` after the unit started | Stop it, delete its registration |
-| Worker older than `max_job_s`, busy or not | Stop it (job time limit), delete its registration when GitHub allows |
+| A job exceeds explicitly enabled `max_job_s` | Force stop only if `force_max_job = true`; duration starts at GitHub `started_at` |
 | Idle workers above `min_idle`, no demand for `scale_in_idle_s` | Delete the registration first; stop the worker only if that worked |
 | Registration of ours with no worker | Delete it (unless busy; then later) |
 | Failed unit of ours | Clear the record |
@@ -50,6 +50,26 @@ Safety rules:
 
 A second job source (QuorumGit) implements `Forge`; another worker backend implements
 `Backend`. Reconciliation does not change.
+
+Budgets and singleton locks are **host-local**. Multiple hosts must use distinct routing
+labels/capabilities unless an external fleet allocator coordinates global demand and capacity.
+No fleet-wide cap is provided by this controller.
+
+Each pool registers its custom `label` plus every entry in `capabilities` with GitHub. Demand
+matching uses that same configured set, so a job requesting `self-hosted`, `linux`, `x64`, and
+the pool label can only be counted when the worker is registered with all four. The Bash
+launcher uses `RUNNER_CAPABILITIES` for its direct spawn paths.
+
+`capabilities` and `RUNNER_CAPABILITIES` are empty by default, so a worker carries only its
+pool label and only workflows that ask for that label can reach it. GitHub gives a job to any
+runner carrying every label the job asks for, so with `self-hosted` registered a workflow asking
+only for `self-hosted` could land on an experimental worker. Add extra labels to a pool only
+after checking that no workflow outside the pool asks for a subset of them.
+
+VM admission always reads Linux `MemAvailable`. Windows free-memory telemetry is optional and
+disabled by default with `windows_memory_telemetry = false`; enable it only where
+`powershell.exe` interop is deliberately available. With WSL interop disabled, Linux telemetry
+remains the admission source and reflects the WSL VM memory limit.
 
 ## Build and test
 

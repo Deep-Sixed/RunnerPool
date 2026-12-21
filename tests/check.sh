@@ -57,8 +57,14 @@ grep -q 'refused: egress table inet runnerpool does not cover uid 2003' controll
 if grep -nE '(--jitconfig|Runner.Listener run --)' controller/runnerpool controller/firecracker/* | grep -v '^\s*#'; then
   bad "JIT config passed on a command line"; else ok "no JIT config on a command line"; fi
 
-# 7. Workers carry only their own label (no default self-hosted labels).
-grep -q "labels:\[\$l\]" controller/runnerpool && ok "workers carry one label" || bad "worker labels changed"
+# 7. Both controller and legacy Bash JIT registrations carry the configured capability labels.
+grep -q '"labels": labels' controller/runnerpoold/src/forge.rs && ok "Rust JIT registrations carry configured labels" || bad "Rust JIT label registration changed"
+grep -q 'RUNNER_CAPABILITIES' controller/runnerpool && ok "Bash JIT registrations carry configured capabilities" || bad "Bash capability registration changed"
+grep -qx ': "${RUNNER_CAPABILITIES:=}"' controller/runnerpool && ok "extra runner labels are opt-in" || bad "extra runner labels on by default"
+grep -q 'start_container "\$name" "\$jit" "\$cpus" "\$memory_mib"' controller/runnerpool &&
+  ok "controller CPU and memory commitments reach container launcher" || bad "container resource commitments are not passed"
+grep -q 'runnerpool-fc-runner jit "\$cpus" "\$guest_mib"' controller/runnerpool &&
+  ok "controller CPU and memory commitments reach VM launcher" || bad "VM resource commitments are not passed"
 
 # 8. Example config parses as shell.
 bash -n controller/runnerpool.conf.example && ok "runnerpool.conf.example parses" || bad "runnerpool.conf.example"

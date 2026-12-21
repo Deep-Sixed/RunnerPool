@@ -1,25 +1,30 @@
-# runnerpoold configuration: /etc/runnerpool/runnerpoold.toml (root 0600 or 0644; no secrets).
+# runnerpoold configuration: /etc/runnerpool/runnerpoold.toml (root-owned; no secrets).
 # Check it with: runnerpoold --config /etc/runnerpool/runnerpoold.toml check-config
 
 # Owner id in every worker name this controller starts (rp-w-<instance>-<pool>-<id>).
 # Workers without it, such as ones from `runnerpool spawn`, are counted but never touched.
 instance = "p70a"
 repo = "OWNER/REPO"
-#token_file = "/etc/runnerpool/github.token"
+#token_file = "/etc/runnerpool/github.token"   # root-owned, 0400 or 0600
 #api_url = "https://api.github.com"
 #poll_interval_s = 15
 #launcher = "/usr/local/sbin/runnerpool"
 #secret_dir = "/run/runnerpool"
+# Query Windows free RAM in addition to Linux MemAvailable for VM admission. Leave false when
+# WSL interop is disabled; Linux MemAvailable reflects the WSL VM memory limit.
+#windows_memory_telemetry = false
 
 # Shared by every pool and by workers this controller does not own. Matches the existing
 # caps: 6 CPUs and 12 GiB for each of the container and microVM pools on P70.
 [budget]
 cpus = 6
 memory_mib = 12288
+memory_reserve_mib = 4096
 
 [timeouts]
 register_s = 300        # stop a worker whose runner is not online this long after start
-max_job_s = 10800       # stop any worker older than this (job time limit)
+max_job_s = 10800       # optional; measured from GitHub's job started_at
+force_max_job = false   # busy jobs are never stopped unless explicitly enabled
 scale_in_idle_s = 300   # retire idle workers above min_idle after this long without demand
 
 # The labels below are the experimental ones. Production workflows do not use them, so
@@ -28,6 +33,9 @@ scale_in_idle_s = 300   # retire idle workers above min_idle after this long wit
 name = "ct"
 kind = "container"
 label = "runnerpool-exp"
+# Extra labels are opt-in. With them, a workflow asking only for self-hosted/linux/x64
+# (a subset) could be given this worker, so add them only after checking every workflow.
+#capabilities = ["self-hosted", "linux", "x64"]
 max = 2
 min_idle = 0
 cpus = 3
@@ -39,4 +47,4 @@ memory_mib = 5120       # --memory=5g in the container launcher
 #label = "runnerpool-vm"
 #max = 2
 #cpus = 3
-#memory_mib = 4224      # 4096 MiB guest + 128 MiB VMM overhead (the launcher's cgroup cap)
+#memory_mib = 4224      # 4096 MiB guest + 128 MiB VMM overhead; applied by the launcher

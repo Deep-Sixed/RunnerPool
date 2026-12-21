@@ -1,12 +1,13 @@
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 use runnerpoold::backend::Systemd;
 use runnerpoold::config::Config;
 use runnerpoold::controller::{Controller, Outcome, SystemClock};
 use runnerpoold::forge::GitHub;
 use runnerpoold::model::Secret;
+use runnerpoold::security::{lock_host_launcher, lock_instance, read_root_secret};
 
 /// RunnerPool controller: keeps disposable GitHub Actions workers matched to queued jobs.
 #[derive(Parser)]
@@ -36,10 +37,13 @@ enum Cmd {
 }
 
 fn controller(cfg: Config) -> Result<Controller<GitHub, Systemd, SystemClock>> {
-    let token = std::fs::read_to_string(&cfg.token_file)
-        .with_context(|| format!("reading token {}", cfg.token_file.display()))?;
-    let forge = GitHub::new(&cfg.api_url, &cfg.repo, Secret::new(token.trim().to_string()))?;
-    let backend = Systemd { launcher: cfg.launcher.clone(), secret_dir: cfg.secret_dir.clone() };
+    let token = read_root_secret(&cfg.token_file)?;
+    let forge = GitHub::new(&cfg.api_url, &cfg.repo, Secret::new(token))?;
+    let backend = Systemd {
+        launcher: cfg.launcher.clone(),
+        secret_dir: cfg.secret_dir.clone(),
+        windows_memory_telemetry: cfg.windows_memory_telemetry,
+    };
     Ok(Controller::new(cfg, forge, backend, SystemClock))
 }
 
@@ -54,9 +58,18 @@ async fn main() -> Result<()> {
     let cfg = Config::load(&cli.config)?;
     match cli.cmd {
         Cmd::CheckConfig => {
+            let _ = read_root_secret(&cfg.token_file)?;
             println!("{} ok: instance {}, {} pool(s)", cli.config.display(), cfg.instance, cfg.pools.len());
         }
         Cmd::Once { apply } => {
+            let _locks = if apply {
+                Some((
+                    lock_instance(std::path::Path::new("/run/lock"), &cfg.instance)?,
+                    lock_host_launcher(std::path::Path::new("/run/lock"))?,
+                ))
+            } else {
+                None
+            };
             let mut c = controller(cfg)?;
             c.dry_run = !apply;
             let pass = c.tick().await;
@@ -87,6 +100,14 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Run { dry_run } => {
+            let _locks = if dry_run {
+                None
+            } else {
+                Some((
+                    lock_instance(std::path::Path::new("/run/lock"), &cfg.instance)?,
+                    lock_host_launcher(std::path::Path::new("/run/lock"))?,
+                ))
+            };
             let mut c = controller(cfg)?;
             c.dry_run = dry_run;
             let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;

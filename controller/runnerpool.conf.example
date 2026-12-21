@@ -2,6 +2,9 @@
 # repository and the dedicated label are set here, not in the code.
 REPO=owner/repo
 LABEL=runnerpool-exp
+# Extra labels for runners created by the Bash launcher (default: none). Opt-in: with them,
+# a workflow asking only for a subset (e.g. self-hosted) could be given an experimental worker.
+#RUNNER_CAPABILITIES="self-hosted linux x64"
 MAX=4
 # MicroVM workers (optional; defaults shown)
 #LABEL_VM=runnerpool-vm

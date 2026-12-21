@@ -68,14 +68,21 @@ impl<F: Forge, B: Backend, C: Clock> Controller<F, B, C> {
                 None
             }
         };
-        let queued = match self.forge.queued_jobs().await {
+        let jobs = match self.forge.jobs().await {
             Ok(q) => Some(q),
             Err(e) => {
                 warn!(error = %e, "listing queued jobs failed");
                 None
             }
         };
-        Observation { now: self.clock.now(), units, runners, queued }
+        let vm_memory = match self.backend.vm_memory_snapshot().await {
+            Ok(m) => m,
+            Err(e) => {
+                warn!(error = %e, "VM memory telemetry unavailable; new VM starts will be deferred");
+                None
+            }
+        };
+        Observation { now: self.clock.now(), units, runners, jobs, vm_memory }
     }
 
     pub async fn tick(&mut self) -> Pass {
@@ -116,19 +123,31 @@ impl<F: Forge, B: Backend, C: Clock> Controller<F, B, C> {
                 Err(ForgeError::Busy) => Outcome::Skipped("runner turned busy".into()),
                 Err(e) => Outcome::Failed(e.to_string()),
             },
-            Action::Stop { name, runner_id, .. } => {
+            Action::Stop { name, runner_id, reason } => {
+                // Max-job termination is an explicit force policy. Registration/offline
+                // cleanup must first prove GitHub will let us remove the runner.
+                let force_busy = matches!(reason, crate::reconcile::Reason::MaxJobTime);
+                if !force_busy {
+                    if let Some(id) = runner_id {
+                        match self.forge.delete_runner(*id).await {
+                            Ok(_) => {}
+                            Err(ForgeError::Busy) => return Outcome::Skipped("runner became busy; kept".into()),
+                            Err(e) => return Outcome::Failed(format!("pre-stop deregistration: {e}")),
+                        }
+                    }
+                }
                 if let Err(e) = self.backend.stop(name).await {
                     return Outcome::Failed(format!("stop: {e}"));
                 }
-                match runner_id {
-                    None => Outcome::Done,
-                    Some(id) => match self.forge.delete_runner(*id).await {
-                        Ok(_) => Outcome::Done,
-                        // Busy until GitHub notices it is gone; deleted on a later pass.
-                        Err(ForgeError::Busy) => Outcome::Done,
-                        Err(e) => Outcome::Failed(format!("stopped; deregister later: {e}")),
-                    },
+                if force_busy {
+                    if let Some(id) = runner_id {
+                        match self.forge.delete_runner(*id).await {
+                            Ok(_) | Err(ForgeError::Busy) => return Outcome::Done,
+                            Err(e) => return Outcome::Failed(format!("stopped; deregister later: {e}")),
+                        }
+                    }
                 }
+                Outcome::Done
             }
             Action::Retire { name, runner_id } => match self.forge.delete_runner(*runner_id).await {
                 Ok(Deleted::Yes) | Ok(Deleted::NotFound) => match self.backend.stop(name).await {
@@ -138,16 +157,19 @@ impl<F: Forge, B: Backend, C: Clock> Controller<F, B, C> {
                 Err(ForgeError::Busy) => Outcome::Skipped("runner took a job; kept".into()),
                 Err(e) => Outcome::Failed(e.to_string()),
             },
-            Action::Launch { pool, kind, label, name } => {
+            Action::Launch { pool, kind, name } => {
                 let now = self.clock.now();
-                let jit = match self.forge.register(&name.full, label).await {
+                let registration_labels =
+                    self.cfg.registration_labels(self.cfg.pool(pool).expect("planned pool exists"));
+                let jit = match self.forge.register(&name.full, &registration_labels).await {
                     Ok(j) => j,
                     Err(e) => {
                         self.memory.launch_failed(pool, now);
                         return Outcome::Failed(format!("register: {e}"));
                     }
                 };
-                match self.backend.launch(*kind, name, &jit.encoded).await {
+                let resources = self.cfg.pool(pool).expect("planned pool exists");
+                match self.backend.launch(*kind, name, &jit.encoded, resources.cpus, resources.memory_mib).await {
                     Ok(()) => {
                         self.memory.launch_succeeded(pool);
                         Outcome::Done
