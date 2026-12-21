@@ -10,6 +10,13 @@
 # toolchain and network checks instead. Secret "BENCH": no registration; runs rp-bench
 # (controller/bench/rp-bench, installed at /usr/local/lib/runnerpool/rp-bench) as the runner
 # user, then reports guest memory before and after dropping the page cache.
+#
+# The image also carries libeatmydata (Ubuntu 24.04's libeatmydata1, the image's release,
+# pinned by SHA-256) at /usr/local/lib/rp/libeatmydata.so. It is inert unless the kernel
+# argument rp.nosync=1 is set (RP_VM_NOSYNC=1 in the launcher): stage 2 then preloads it
+# into the runner and every job process, so fsync, fdatasync, sync, syncfs, msync and
+# sync_file_range return at once and O_SYNC/O_DSYNC are dropped. The scratch disk is
+# destroyed after every job, so durability buys nothing there.
 set -eu
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 [ "${RP_NICE:-}" = 1 ] || exec env RP_NICE=1 nice -n 19 ionice -c3 "$0" "$@"
@@ -28,6 +35,13 @@ mkdir -p "$R/mnt/s" "$R/mnt/root" "$R/runner"
 echo "nameserver 1.1.1.1" > "$R/etc/resolv.conf.rp"; rm -f "$R/etc/resolv.conf"; mv "$R/etc/resolv.conf.rp" "$R/etc/resolv.conf"
 echo rp-microvm > "$R/etc/hostname"
 install -m 755 /usr/local/lib/runnerpool/rp-bench "$R/usr/local/bin/rp-bench"
+EMD=libeatmydata1_131-1ubuntu1_amd64.deb
+EMD_SHA=004e7374215af769f399cca6e4a0a45774b74f6dfe4f62e6e87411fe297843b1
+curl -fsSL -o "$T/$EMD" "http://archive.ubuntu.com/ubuntu/pool/main/libe/libeatmydata/$EMD"
+echo "$EMD_SHA  $T/$EMD" | sha256sum -c --quiet
+mkdir "$T/emd"; dpkg-deb -x "$T/$EMD" "$T/emd"
+install -D -m 644 "$T/emd/usr/lib/x86_64-linux-gnu/libeatmydata.so.1.3.0" "$R/usr/local/lib/rp/libeatmydata.so"
+install -D -m 644 "$T/emd/usr/share/doc/libeatmydata1/copyright" "$R/usr/share/doc/libeatmydata1/copyright"
 cat > "$R/sbin/rp-runner-init" <<'EOF'
 #!/bin/sh
 # Stage 1: writable overlay root on the per-VM scratch disk, then chroot into it.
@@ -53,13 +67,16 @@ J=$(tr -d '\0' < /dev/vdb)
 # if the guest's page cache exceeds N MiB, drop clean cache. With the balloon's free page
 # reporting the freed memory then goes back to the host. Off (0) unless the launcher sets it.
 TRIM=$(sed -n 's/.*rp\.trim_mb=\([0-9]*\).*/\1/p' /proc/cmdline); TRIM=${TRIM:-0}
+# Optional fsync skipping (kernel argument rp.nosync=1): see the header.
+NOSYNC=0; grep -q 'rp\.nosync=1' /proc/cmdline && [ -r /usr/local/lib/rp/libeatmydata.so ] && NOSYNC=1
 if [ "$TRIM" -gt 0 ]; then
   ( while sleep 30; do c=$(awk '/^Cached/{print int($2/1024)}' /proc/meminfo)
       [ "$c" -gt "$TRIM" ] && echo 1 > /proc/sys/vm/drop_caches; done ) &
 fi
-echo "RP-RUNNER stage2 uptime_s=$(cut -d' ' -f1 /proc/uptime) nproc=$(nproc) mem=$(awk '/MemTotal/{print $2}' /proc/meminfo)kB scratch_free=$(df -h / | awk 'NR==2{print $4}') trim_mb=$TRIM"
+echo "RP-RUNNER stage2 uptime_s=$(cut -d' ' -f1 /proc/uptime) nproc=$(nproc) mem=$(awk '/MemTotal/{print $2}' /proc/meminfo)kB scratch_free=$(df -h / | awk 'NR==2{print $4}') trim_mb=$TRIM nosync=$NOSYNC"
 cp -a /opt/runner-template/. /runner/ && chown -R 2001:2001 /runner /home/runner /opt/hostedtoolcache
 ENVS="HOME=/home/runner PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 RUNNER_TOOL_CACHE=/opt/hostedtoolcache AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache"
+[ "$NOSYNC" = 1 ] && ENVS="$ENVS LD_PRELOAD=/usr/local/lib/rp/libeatmydata.so"
 asrunner() { setpriv --reuid=2001 --regid=2001 --init-groups --no-new-privs env -i $ENVS "$@"; }
 if [ "$J" = TEST ]; then
   unset J
@@ -73,6 +90,7 @@ if [ "$J" = TEST ]; then
 elif [ "$J" = BENCH ]; then
   unset J
   echo "RP-RUNNER uid as runner: $(asrunner id -u)"
+  echo "RP-BENCH-ENV nosync=$NOSYNC preload=$(asrunner sh -c 'grep -c libeatmydata /proc/self/maps')"
   asrunner /usr/local/bin/rp-bench /home/runner/rp-bench
   mf() { awk '/MemFree/{f=$2} /^Cached/{c=$2} END{printf "free_mb=%d cached_mb=%d", f/1024, c/1024}' /proc/meminfo; }
   sleep 5; echo "RP-MEMCHECK before-drop $(mf)"

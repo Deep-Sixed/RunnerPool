@@ -67,7 +67,11 @@ so the design avoids it.
 - **Forwarding and NAT:** switched on **inside that namespace only**. Traffic leaves P70
   as ordinary sockets owned by uid 2003, so the existing RunnerPool egress table (now
   covering uids 2002 and 2003) applies the same policy as for container workers: public
-  hosts only.
+  hosts only. (Until 2026-12-19 uid 2003 was added to the live rules by
+  `runnerpool-fc-netprobe` editing `/etc/runnerpool/egress.nft`, while `setup-host.sh`
+  still wrote uid 2002 only, so re-running it would have dropped the microVM rules.
+  `setup-host.sh` now writes both uids, the launcher refuses to start a VM unless the
+  live table covers uid 2003, and `tests/check.sh` checks it in CI.)
 - **Jailer:** Firecracker's jailer runs as root. It creates a chroot (kernel and root
   filesystem hard-linked in), a new PID namespace, and a cgroup (`runnerpool-vm/<id>`,
   1 CPU, 640 MiB, all VMs together capped at 2 CPUs and 4 GiB). It joins the namespace
@@ -311,7 +315,11 @@ cgroups and `rp-v-*` registrations for leftovers.
 1. ~~A fair CPU and disk comparison.~~ Done: see
    [microbench-mb2](benchmarks/microbench-mb2.md). `RP_VM_IO=Async` (io_uring) was then
    measured against the default Sync engine: no meaningful gain, so Sync stays the
-   default (details in the same document).
+   default (details in the same document). A pre-allocated scratch image
+   (`RP_VM_SCRATCH_ALLOC=falloc|zero`) gave no gain either, and zero-filling costs
+   16–25 s per VM: see [microbench-mb3-alloc](benchmarks/microbench-mb3-alloc.md).
+   Skipping fsync in the guest (`VM_NOSYNC=1`) did not change the 1 GiB write either: its
+   cost is first-touch guest memory. See [microbench-mb4-nosync](benchmarks/microbench-mb4-nosync.md).
 2. ~~A real job with the balloon on.~~ Done: no memory saving during the job (above).
    The cache trim (vm3-trim) cut the peak by 1.2 GB to 4.05 GB. A 4 GiB VM (vm4-4gib)
    held 4.34 GB at peak with no loss of speed and is now the default.
