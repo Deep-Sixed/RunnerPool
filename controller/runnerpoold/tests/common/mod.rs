@@ -1,0 +1,386 @@
+//! Test doubles: a fake GitHub REST API served over real HTTP (so the real client, paging
+//! and error handling are exercised), a simulated worker host, and a manual clock.
+
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Result, bail};
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use runnerpoold::backend::{Backend, VmMemorySnapshot};
+use runnerpoold::config::Config;
+use runnerpoold::controller::{Clock, Controller};
+use runnerpoold::forge::GitHub;
+use runnerpoold::model::{GhRunner, Kind, Secret, Unit, UnitState, WorkerName};
+use serde_json::{Value, json};
+
+pub const T0: u64 = 1_766_000_000;
+
+#[derive(Clone)]
+pub struct ManualClock(pub Arc<AtomicU64>);
+impl ManualClock {
+    pub fn new() -> Self {
+        ManualClock(Arc::new(AtomicU64::new(T0)))
+    }
+    pub fn advance(&self, s: u64) {
+        self.0.fetch_add(s, Ordering::SeqCst);
+    }
+}
+impl Clock for ManualClock {
+    fn now(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Fake GitHub
+
+#[derive(Debug, Clone)]
+pub struct FakeJob {
+    pub id: u64,
+    pub run_id: u64,
+    /// queued | in_progress | completed
+    pub status: String,
+    pub labels: Vec<String>,
+    pub runner: Option<String>,
+    pub started_at: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct Hub {
+    pub runners: Vec<GhRunner>,
+    pub jobs: Vec<FakeJob>,
+    pub next_id: u64,
+    /// Answer HTTP 500 for this page of the runner list.
+    pub fail_runners_page: Option<usize>,
+    /// Answer HTTP 500 for every jobs listing.
+    pub fail_jobs: bool,
+    pub fail_register: bool,
+    /// Runner names whose deletion is refused as busy (a job arrived just before).
+    pub busy_on_delete: Vec<String>,
+    /// Every mutating call: "POST name" / "DELETE id".
+    pub writes: Vec<String>,
+    /// Exact label vectors sent to the JIT registration endpoint.
+    pub registration_labels: Vec<(String, Vec<String>)>,
+}
+
+#[derive(Clone)]
+pub struct FakeGitHub(pub Arc<Mutex<Hub>>);
+
+fn page<T: Clone>(items: &[T], q: &HashMap<String, String>) -> (usize, Vec<T>) {
+    let per: usize = q.get("per_page").and_then(|v| v.parse().ok()).unwrap_or(30);
+    let p: usize = q.get("page").and_then(|v| v.parse().ok()).unwrap_or(1);
+    let start = (p - 1) * per;
+    (items.len(), items.iter().skip(start).take(per).cloned().collect())
+}
+
+async fn list_runners(State(h): State<FakeGitHub>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let hub = h.0.lock().unwrap();
+    let p: usize = q.get("page").and_then(|v| v.parse().ok()).unwrap_or(1);
+    if hub.fail_runners_page == Some(p) {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    let (total, items) = page(&hub.runners, &q);
+    let items: Vec<Value> =
+        items.iter().map(|r| json!({"id": r.id, "name": r.name, "status": r.status, "busy": r.busy})).collect();
+    Json(json!({"total_count": total, "runners": items})).into_response()
+}
+
+async fn list_runs(State(h): State<FakeGitHub>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let hub = h.0.lock().unwrap();
+    let want = q.get("status").cloned().unwrap_or_default();
+    let mut runs: Vec<u64> = Vec::new();
+    for j in &hub.jobs {
+        // A run is queued while any job is queued and none started; in progress otherwise,
+        // until all are completed.
+        let mine: Vec<&FakeJob> = hub.jobs.iter().filter(|x| x.run_id == j.run_id).collect();
+        let status = if mine.iter().all(|x| x.status == "completed") {
+            "completed"
+        } else if mine.iter().all(|x| x.status == "queued") {
+            "queued"
+        } else {
+            "in_progress"
+        };
+        if status == want && !runs.contains(&j.run_id) {
+            runs.push(j.run_id);
+        }
+    }
+    let (total, items) = page(&runs, &q);
+    let items: Vec<Value> = items.iter().map(|id| json!({"id": id})).collect();
+    Json(json!({"total_count": total, "workflow_runs": items})).into_response()
+}
+
+async fn list_jobs(
+    State(h): State<FakeGitHub>,
+    Path((_o, _r, run)): Path<(String, String, u64)>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let hub = h.0.lock().unwrap();
+    if hub.fail_jobs {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+    let jobs: Vec<Value> = hub
+        .jobs
+        .iter()
+        .filter(|j| j.run_id == run)
+        .map(|j| json!({"id": j.id, "status": j.status, "labels": j.labels, "runner_name": j.runner, "started_at": j.started_at}))
+        .collect();
+    let (total, items) = page(&jobs, &q);
+    Json(json!({"total_count": total, "jobs": items})).into_response()
+}
+
+async fn register(State(h): State<FakeGitHub>, Json(body): Json<Value>) -> Response {
+    let mut hub = h.0.lock().unwrap();
+    if hub.fail_register {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let name = body["name"].as_str().unwrap().to_string();
+    let labels = body["labels"].as_array().expect("registration labels are an array");
+    let labels = labels.iter().map(|label| label.as_str().expect("label is a string").to_string()).collect();
+    if hub.runners.iter().any(|r| r.name == name) {
+        return StatusCode::CONFLICT.into_response();
+    }
+    hub.next_id += 1;
+    let id = 1000 + hub.next_id;
+    hub.registration_labels.push((name.clone(), labels));
+    hub.runners.push(GhRunner { id, name: name.clone(), status: "offline".into(), busy: false });
+    hub.writes.push(format!("POST {name}"));
+    Json(json!({"runner": {"id": id, "name": name}, "encoded_jit_config": format!("JIT-SECRET-{name}")}))
+        .into_response()
+}
+
+async fn delete_runner(State(h): State<FakeGitHub>, Path((_o, _r, id)): Path<(String, String, u64)>) -> Response {
+    let mut hub = h.0.lock().unwrap();
+    hub.writes.push(format!("DELETE {id}"));
+    let Some(i) = hub.runners.iter().position(|r| r.id == id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let r = &hub.runners[i];
+    if r.busy || hub.busy_on_delete.contains(&r.name) {
+        return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"message": "still running a job"}))).into_response();
+    }
+    hub.runners.remove(i);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+impl FakeGitHub {
+    /// Serves the fake API on a random local port; returns its base URL.
+    pub async fn start() -> (FakeGitHub, String) {
+        let fake = FakeGitHub(Arc::new(Mutex::new(Hub::default())));
+        let app = Router::new()
+            .route("/repos/{o}/{r}/actions/runners", get(list_runners))
+            .route("/repos/{o}/{r}/actions/runners/generate-jitconfig", post(register))
+            .route("/repos/{o}/{r}/actions/runners/{id}", delete(delete_runner))
+            .route("/repos/{o}/{r}/actions/runs", get(list_runs))
+            .route("/repos/{o}/{r}/actions/runs/{run}/jobs", get(list_jobs))
+            .with_state(fake.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (fake, url)
+    }
+
+    pub fn hub(&self) -> std::sync::MutexGuard<'_, Hub> {
+        self.0.lock().unwrap()
+    }
+
+    /// Queues a job asking for `labels`; returns its id.
+    pub fn queue(&self, labels: &[&str]) -> u64 {
+        let mut h = self.hub();
+        h.next_id += 1;
+        let id = h.next_id;
+        h.jobs.push(FakeJob {
+            id,
+            run_id: 5000 + id,
+            status: "queued".into(),
+            labels: labels.iter().map(|s| s.to_string()).collect(),
+            runner: None,
+            started_at: None,
+        });
+        id
+    }
+
+    pub fn add_runner(&self, name: &str, status: &str, busy: bool) -> u64 {
+        let mut h = self.hub();
+        h.next_id += 1;
+        let id = 1000 + h.next_id;
+        h.runners.push(GhRunner { id, name: name.into(), status: status.into(), busy });
+        id
+    }
+
+    pub fn runner(&self, name: &str) -> Option<GhRunner> {
+        self.hub().runners.iter().find(|r| r.name == name).cloned()
+    }
+
+    /// The worker's runner connects to GitHub.
+    pub fn come_online(&self, name: &str) {
+        let mut h = self.hub();
+        let r = h.runners.iter_mut().find(|r| r.name == name).expect("registered");
+        r.status = "online".into();
+    }
+
+    /// GitHub hands the oldest queued job with `label` to `name`.
+    pub fn assign(&self, name: &str, label: &str) {
+        self.assign_at(name, label, T0);
+    }
+
+    pub fn assign_at(&self, name: &str, label: &str, now: u64) {
+        let mut h = self.hub();
+        let j = h.jobs.iter_mut().find(|j| j.status == "queued" && j.labels == [label]).expect("a queued job");
+        j.status = "in_progress".into();
+        j.runner = Some(name.into());
+        j.started_at = Some(chrono::DateTime::from_timestamp(now as i64, 0).unwrap().to_rfc3339());
+        let r = h.runners.iter_mut().find(|r| r.name == name).expect("registered");
+        r.busy = true;
+    }
+
+    pub fn writes(&self) -> Vec<String> {
+        self.hub().writes.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Simulated worker host
+
+#[derive(Debug, Default)]
+pub struct HostState {
+    pub units: Vec<Unit>,
+    pub fail_list: bool,
+    pub fail_launch: bool,
+    /// Secrets handed to launches, by worker name.
+    pub secrets: HashMap<String, String>,
+    pub stops: Vec<String>,
+    pub vm_memory: Option<VmMemorySnapshot>,
+}
+
+#[derive(Clone)]
+pub struct SimHost {
+    pub state: Arc<Mutex<HostState>>,
+    pub clock: ManualClock,
+}
+
+impl SimHost {
+    pub fn new(clock: ManualClock) -> Self {
+        let state = HostState {
+            vm_memory: Some(VmMemorySnapshot { linux_available_bytes: 32 * 1024 * 1024 * 1024, ..Default::default() }),
+            ..HostState::default()
+        };
+        SimHost { state: Arc::new(Mutex::new(state)), clock }
+    }
+    pub fn st(&self) -> std::sync::MutexGuard<'_, HostState> {
+        self.state.lock().unwrap()
+    }
+    pub fn names(&self) -> Vec<String> {
+        self.st().units.iter().map(|u| u.name.full.clone()).collect()
+    }
+    /// A unit started by someone else (`runnerpool spawn`, another controller).
+    pub fn add_unit(&self, name: &str, state: UnitState) {
+        let since = Some(self.clock.now());
+        self.st().units.push(Unit { name: WorkerName::parse(name).unwrap(), state, since });
+    }
+    /// The ephemeral runner finished its job and exited: the unit is gone.
+    pub fn exit(&self, name: &str) {
+        self.st().units.retain(|u| u.name.full != name);
+    }
+}
+
+impl Backend for SimHost {
+    async fn list(&self) -> Result<Vec<Unit>> {
+        let s = self.st();
+        if s.fail_list {
+            bail!("systemctl: simulated failure");
+        }
+        Ok(s.units.clone())
+    }
+    async fn launch(&self, kind: Kind, name: &WorkerName, jit: &Secret, _cpus: u32, _memory_mib: u64) -> Result<()> {
+        let now = self.clock.now();
+        let mut s = self.st();
+        assert_eq!(kind, name.kind);
+        if s.fail_launch {
+            bail!("launcher: simulated failure");
+        }
+        s.secrets.insert(name.full.clone(), jit.expose().to_string());
+        s.units.push(Unit { name: name.clone(), state: UnitState::Running, since: Some(now) });
+        Ok(())
+    }
+    async fn stop(&self, name: &WorkerName) -> Result<()> {
+        let mut s = self.st();
+        s.stops.push(name.full.clone());
+        s.units.retain(|u| u.name != *name);
+        Ok(())
+    }
+    async fn reset_failed(&self, name: &WorkerName) -> Result<()> {
+        self.st().units.retain(|u| !(u.name == *name && u.state == UnitState::Failed));
+        Ok(())
+    }
+    async fn vm_memory_snapshot(&self) -> Result<Option<VmMemorySnapshot>> {
+        Ok(self.st().vm_memory.clone())
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+
+pub const LABEL: &str = "runnerpool-exp";
+pub const VM_LABEL: &str = "runnerpool-vm";
+
+pub fn config(api_url: &str, extra_pools: &str) -> Config {
+    let text = format!(
+        r#"
+instance = "p70a"
+repo = "o/r"
+api_url = "{api_url}"
+[budget]
+cpus = 6
+memory_mib = 12288
+memory_reserve_mib = 4096
+[timeouts]
+register_s = 300
+scale_in_idle_s = 300
+[[pool]]
+name = "ct"
+kind = "container"
+label = "{LABEL}"
+capabilities = ["self-hosted", "linux", "x64"]
+max = 2
+cpus = 3
+memory_mib = 5120
+{extra_pools}
+"#
+    );
+    Config::parse(&text).unwrap()
+}
+
+pub type TestController = Controller<GitHub, SimHost, ManualClock>;
+
+pub struct World {
+    pub gh: FakeGitHub,
+    pub host: SimHost,
+    pub clock: ManualClock,
+    pub url: String,
+}
+
+impl World {
+    pub async fn new() -> World {
+        let (gh, url) = FakeGitHub::start().await;
+        let clock = ManualClock::new();
+        World { gh, host: SimHost::new(clock.clone()), clock, url }
+    }
+
+    /// A fresh controller process: same host and GitHub, empty memory.
+    pub fn controller(&self, extra_pools: &str) -> TestController {
+        let cfg = config(&self.url, extra_pools);
+        let forge = GitHub::new(&cfg.api_url, &cfg.repo, Secret::new("test-token".into())).unwrap();
+        Controller::new(cfg, forge, self.host.clone(), self.clock.clone())
+    }
+
+    /// Names of our workers on the host.
+    pub fn ours(&self) -> Vec<String> {
+        self.host.names().into_iter().filter(|n| n.starts_with("rp-w-p70a-") || n.starts_with("rp-v-p70a-")).collect()
+    }
+}

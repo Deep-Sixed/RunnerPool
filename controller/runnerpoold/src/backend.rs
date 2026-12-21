@@ -1,0 +1,309 @@
+//! Where workers run: systemd units started by the existing bash launcher. The controller
+//! talks to it only through [`Backend`], so the reconciliation logic is tested against a
+//! simulated backend and the launchers stay the tested bash code.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+
+use crate::model::{Kind, Secret, Unit, UnitState, WorkerName};
+
+#[allow(async_fn_in_trait)]
+pub trait Backend {
+    /// Every RunnerPool worker unit on the host (owned or not). All of them or an error.
+    async fn list(&self) -> Result<Vec<Unit>>;
+    /// Starts one worker for a registration. On error the caller deletes the registration;
+    /// if a unit was started anyway, reconciliation stops it once it fails to come online.
+    async fn launch(&self, kind: Kind, name: &WorkerName, jit: &Secret, cpus: u32, memory_mib: u64) -> Result<()>;
+    /// Stops a worker and waits for its teardown.
+    async fn stop(&self, name: &WorkerName) -> Result<()>;
+    /// Forgets a failed unit's record.
+    async fn reset_failed(&self, name: &WorkerName) -> Result<()>;
+    async fn vm_memory_snapshot(&self) -> Result<Option<VmMemorySnapshot>>;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VmMemorySnapshot {
+    pub linux_available_bytes: u64,
+    pub windows_available_bytes: Option<u64>,
+    pub cgroup_used_bytes: u64,
+    pub cgroup_count: usize,
+}
+
+impl VmMemorySnapshot {
+    pub fn available_bytes(&self) -> u64 {
+        self.windows_available_bytes.map_or(self.linux_available_bytes, |w| self.linux_available_bytes.min(w))
+    }
+}
+
+/// The real backend: `systemctl` to observe, the bash launcher to start and stop.
+pub struct Systemd {
+    pub launcher: PathBuf,
+    pub secret_dir: PathBuf,
+    pub windows_memory_telemetry: bool,
+}
+
+/// Longest a launcher or systemctl call may take; the container launcher waits up to 30 s for
+/// the container and a stop up to 90 s for the job to end. The child is killed past it.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(180);
+
+async fn run(cmd: &mut Command, what: &str) -> Result<String> {
+    let out = tokio::time::timeout(COMMAND_TIMEOUT, cmd.kill_on_drop(true).output())
+        .await
+        .with_context(|| format!("{what} timed out after {} s", COMMAND_TIMEOUT.as_secs()))?
+        .with_context(|| format!("running {what}"))?;
+    if !out.status.success() {
+        bail!("{what} failed ({}): {}", out.status, String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn launch_args(kind: Kind, name: &WorkerName, cpus: u32, memory_mib: u64) -> Vec<String> {
+    vec!["launch".into(), kind.as_str().into(), name.full.clone(), cpus.to_string(), memory_mib.to_string()]
+}
+
+/// Parses `systemctl list-units --plain --no-legend --full` output: the first column of each
+/// line is the unit name. Keeps only RunnerPool worker units.
+pub fn parse_unit_list(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .filter(|u| u.ends_with(".service") && WorkerName::parse(u).is_some())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Parses `systemctl show --timestamp=unix -p Id -p ActiveState -p InactiveExitTimestamp`
+/// output for several units (blocks separated by blank lines). Inactive units are gone and
+/// left out.
+pub fn parse_show(text: &str) -> Result<Vec<Unit>> {
+    let mut units = Vec::new();
+    for block in text.split("\n\n").filter(|b| !b.trim().is_empty()) {
+        let (mut id, mut state, mut since) = (None, None, None);
+        for line in block.lines() {
+            match line.split_once('=') {
+                Some(("Id", v)) => id = Some(v.to_string()),
+                Some(("ActiveState", v)) => state = Some(v.to_string()),
+                Some(("InactiveExitTimestamp", v)) => {
+                    since = v.strip_prefix('@').and_then(|s| s.trim().parse::<u64>().ok())
+                }
+                _ => {}
+            }
+        }
+        let (Some(id), Some(state)) = (id, state) else {
+            bail!("unexpected systemctl show output: {block:?}");
+        };
+        let Some(name) = WorkerName::parse(&id) else { continue };
+        let state = match state.as_str() {
+            "active" | "activating" | "reloading" | "refreshing" => UnitState::Running,
+            "deactivating" => UnitState::Stopping,
+            "failed" => UnitState::Failed,
+            "inactive" => continue,
+            other => bail!("unit {id}: unknown ActiveState {other:?}"),
+        };
+        units.push(Unit { name, state, since });
+    }
+    Ok(units)
+}
+
+impl Systemd {
+    fn jit_path(&self, name: &WorkerName) -> PathBuf {
+        self.secret_dir.join(format!("{}.jit", name.full))
+    }
+
+    async fn write_secret(path: &Path, jit: &Secret) -> Result<()> {
+        let mut f = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .await
+            .with_context(|| format!("creating {}", path.display()))?;
+        f.write_all(jit.expose().as_bytes()).await?;
+        f.sync_all().await?;
+        Ok(())
+    }
+}
+
+impl Backend for Systemd {
+    async fn list(&self) -> Result<Vec<Unit>> {
+        let listed = run(
+            Command::new("systemctl").args([
+                "list-units",
+                "--all",
+                "--plain",
+                "--no-legend",
+                "--full",
+                "rp-w-*.service",
+                "rp-v-*.service",
+            ]),
+            "systemctl list-units",
+        )
+        .await?;
+        let names = parse_unit_list(&listed);
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let shown = run(
+            Command::new("systemctl")
+                .args(["show", "--timestamp=unix", "-p", "Id", "-p", "ActiveState", "-p", "InactiveExitTimestamp"])
+                .args(&names),
+            "systemctl show",
+        )
+        .await?;
+        parse_show(&shown)
+    }
+
+    async fn launch(&self, kind: Kind, name: &WorkerName, jit: &Secret, cpus: u32, memory_mib: u64) -> Result<()> {
+        tokio::fs::create_dir_all(&self.secret_dir).await?;
+        tokio::fs::set_permissions(&self.secret_dir, std::fs::Permissions::from_mode(0o700)).await?;
+        let path = self.jit_path(name);
+        Self::write_secret(&path, jit).await?;
+        // The launcher consumes (shreds) the file; its name, not its content, is on the
+        // command line.
+        let args = launch_args(kind, name, cpus, memory_mib);
+        let res = run(Command::new(&self.launcher).args(&args), "runnerpool launch").await;
+        if res.is_err() {
+            let _ = tokio::fs::remove_file(&path).await;
+        }
+        res.map(|_| ())
+    }
+
+    async fn stop(&self, name: &WorkerName) -> Result<()> {
+        run(Command::new(&self.launcher).args(["stop-local", &name.full]), "runnerpool stop-local").await.map(|_| ())
+    }
+
+    async fn reset_failed(&self, name: &WorkerName) -> Result<()> {
+        run(
+            Command::new("systemctl").args(["reset-failed", &format!("{}.service", name.full)]),
+            "systemctl reset-failed",
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn vm_memory_snapshot(&self) -> Result<Option<VmMemorySnapshot>> {
+        let meminfo = tokio::fs::read_to_string("/proc/meminfo").await.context("read /proc/meminfo")?;
+        let linux_available_bytes = parse_mem_available(&meminfo)?;
+        let windows_available_bytes = if self.windows_memory_telemetry {
+            let output = tokio::time::timeout(
+                Duration::from_secs(5),
+                Command::new("powershell.exe")
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        "[Console]::Write([string]((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory * 1024))",
+                    ])
+                    .output(),
+            )
+            .await
+            .context("Windows memory query timed out")?
+            .context("start Windows memory query")?;
+            if !output.status.success() {
+                bail!("Windows memory query failed: {}", String::from_utf8_lossy(&output.stderr).trim());
+            }
+            Some(
+                String::from_utf8_lossy(&output.stdout)
+                    .trim()
+                    .parse::<u64>()
+                    .context("parse Windows free physical memory bytes")?,
+            )
+        } else {
+            None
+        };
+        let root = Path::new("/sys/fs/cgroup/runnerpool-vm");
+        let mut cgroup_used_bytes = 0u64;
+        let mut cgroup_count = 0usize;
+        match tokio::fs::read_dir(root).await {
+            Ok(mut entries) => {
+                while let Some(entry) = entries.next_entry().await? {
+                    if !entry.file_type().await?.is_dir() {
+                        continue;
+                    }
+                    cgroup_count += 1;
+                    let current = tokio::fs::read_to_string(entry.path().join("memory.current"))
+                        .await
+                        .with_context(|| format!("read memory.current for {}", entry.file_name().to_string_lossy()))?;
+                    cgroup_used_bytes = cgroup_used_bytes
+                        .checked_add(current.trim().parse::<u64>()?)
+                        .context("sum VM cgroup memory.current")?;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).context("read VM cgroup directory"),
+        }
+        Ok(Some(VmMemorySnapshot { linux_available_bytes, windows_available_bytes, cgroup_used_bytes, cgroup_count }))
+    }
+}
+
+fn parse_mem_available(meminfo: &str) -> Result<u64> {
+    let kib = meminfo
+        .lines()
+        .find(|l| l.starts_with("MemAvailable:"))
+        .and_then(|l| l.split_whitespace().nth(1))
+        .context("/proc/meminfo has no valid MemAvailable")?
+        .parse::<u64>()
+        .context("parse MemAvailable KiB")?;
+    kib.checked_mul(1024).context("MemAvailable byte overflow")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unit_list() {
+        let text = "rp-w-p70a-ct-ab12cd34.service loaded active running podman\n\
+                    rp-v-061134-22.service loaded failed failed fc\n\
+                    rp-await-rp-w-1.service loaded active running await\n";
+        assert_eq!(parse_unit_list(text), vec!["rp-w-p70a-ct-ab12cd34.service", "rp-v-061134-22.service"]);
+        assert!(parse_unit_list("").is_empty());
+    }
+
+    #[test]
+    fn show_blocks() {
+        let text = "Id=rp-w-p70a-ct-ab12cd34.service\nActiveState=active\nInactiveExitTimestamp=@1766120000\n\n\
+                    Id=rp-v-061134-22.service\nActiveState=failed\nInactiveExitTimestamp=@1766110000\n\n\
+                    Id=rp-w-p70a-ct-zz99zz99.service\nActiveState=inactive\nInactiveExitTimestamp=\n\n\
+                    Id=rp-w-p70a-ct-yy88yy88.service\nActiveState=activating\nInactiveExitTimestamp=\n";
+        let u = parse_show(text).unwrap();
+        assert_eq!(u.len(), 3);
+        assert_eq!(u[0].state, UnitState::Running);
+        assert_eq!(u[0].since, Some(1766120000));
+        assert_eq!(u[1].state, UnitState::Failed);
+        assert!(u[1].name.owner.is_none());
+        assert_eq!(u[2].since, None);
+        assert!(parse_show("Id=x\n").is_err(), "a block without ActiveState is an error, not empty");
+        assert!(parse_show("Id=rp-w-a-b-cccccccc.service\nActiveState=weird\n").is_err());
+    }
+
+    #[test]
+    fn memory_snapshot_uses_lower_linux_or_windows_availability() {
+        let s = VmMemorySnapshot { linux_available_bytes: 10, windows_available_bytes: Some(4), ..Default::default() };
+        assert_eq!(s.available_bytes(), 4);
+        assert_eq!(parse_mem_available("MemTotal: 2000 kB\nMemAvailable: 256 kB\n").unwrap(), 262_144);
+        assert!(parse_mem_available("MemFree: 100 kB\n").is_err());
+    }
+
+    #[tokio::test]
+    async fn disabled_windows_telemetry_uses_linux_memory_only() {
+        let backend = Systemd {
+            launcher: "/bin/true".into(),
+            secret_dir: "/tmp/runnerpool-test-secrets".into(),
+            windows_memory_telemetry: false,
+        };
+        let snapshot = backend.vm_memory_snapshot().await.unwrap().unwrap();
+        assert!(snapshot.linux_available_bytes > 0);
+        assert_eq!(snapshot.windows_available_bytes, None);
+    }
+
+    #[test]
+    fn pool_resource_commitments_are_passed_to_worker_launcher() {
+        let name = WorkerName::new(Kind::Vm, "p70a", "vm", "ab12cd34");
+        assert_eq!(launch_args(Kind::Vm, &name, 3, 4224), vec!["launch", "vm", "rp-v-p70a-vm-ab12cd34", "3", "4224"]);
+    }
+}

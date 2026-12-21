@@ -1,0 +1,35 @@
+# /etc/systemd/system/runnerpoold.service — the RunnerPool controller.
+# Not enabled by default. Qualify first with `runnerpoold once` (a read-only plan), then
+# `runnerpoold run --dry-run`. Workers are systemd units of their own (rp-w-* / rp-v-*), so
+# stopping or restarting this service leaves running jobs alone; the next start adopts them.
+# Rollback: `systemctl disable --now runnerpoold` and use `runnerpool autoscale` as before.
+[Unit]
+Description=RunnerPool controller
+Wants=network-online.target
+Wants=user@2002.service
+After=network-online.target runnerpool-egress.service
+After=user@2002.service
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/sbin/runnerpoold --config /etc/runnerpool/runnerpoold.toml check-config
+ExecStart=/usr/local/sbin/runnerpoold --config /etc/runnerpool/runnerpoold.toml run
+Restart=on-failure
+RestartSec=10
+# Worker units are separate systemd units and keep running. Let an in-flight bounded backend
+# command finish; if the deadline expires, systemd kills controller child processes as well.
+TimeoutStopSec=300
+# Runs as root so the existing launcher can create worker units. Filesystem and privilege
+# restrictions are kept; writable paths are limited to the runtime, lock, Podman and log dirs.
+User=root
+UMask=0077
+RuntimeDirectory=runnerpoold
+RuntimeDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/run/runnerpool /run/runnerpoold /run/lock /run/user/2002 /home/rp-worker/.local/share/containers /var/log/runnerpool
+PrivateTmp=yes
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=multi-user.target

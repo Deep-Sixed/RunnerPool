@@ -13,6 +13,8 @@
 #   runnerpool spawn-vm N [LABEL]  start N single-use microVM workers (label LABEL_VM by default)
 #   runnerpool stop NAME        stop one worker (rp-w-* or rp-v-*) and delete its registration
 #   runnerpool stop-vms         stop ALL microVM workers and delete their registrations
+#   runnerpool launch container|vm NAME   used by runnerpoold: start one worker for its JIT file
+#   runnerpool stop-local NAME  stop one worker's unit, leaving its registration (runnerpoold)
 #   runnerpool selftest         one unregistered container: isolation checks (no token)
 #   runnerpool sample TAG | sample-stop TAG
 #                               5 s host metrics to /var/log/runnerpool/metrics-TAG.csv
@@ -29,8 +31,9 @@
 #                               lifecycle (provisioning, exits, cleanup) and a residue check
 #
 # Repository-independent: REPO and LABEL come from /etc/runnerpool/runnerpool.conf.
-# Workers carry LABEL only (no self-hosted/linux/x64 defaults), so only workflows that
-# ask for LABEL can reach them. The token (/etc/runnerpool/github.token, root 0400) is
+# Workers carry LABEL plus RUNNER_CAPABILITIES (default: none), so only workflows that ask
+# for LABEL can reach them. Extra labels are opt-in: a workflow asking only for a subset of
+# them (e.g. self-hosted) could otherwise be given an experimental worker. The token (/etc/runnerpool/github.token, root 0400) is
 # used only for runner registration and read-only job queries; it is never printed.
 # Events (spawn, online, exit, cleanup) go to /var/log/runnerpool/events.log.
 set -euo pipefail
@@ -38,6 +41,7 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 CONF=/etc/runnerpool/runnerpool.conf
 [ -r "$CONF" ] && . "$CONF"
 : "${REPO:?set REPO=owner/name in $CONF}"; : "${LABEL:=runnerpool-exp}"; : "${MAX:=4}"
+: "${RUNNER_CAPABILITIES:=}"
 # MicroVM workers (Phase 1E): their own label, so container benchmarks never hand jobs to VMs.
 : "${LABEL_VM:=runnerpool-vm}"; : "${VM_MAX:=2}"; : "${VM_VCPU:=3}"; : "${VM_MEM:=4096}"; : "${VM_SCRATCH:=20}"
 # VM_TRIM_MB: guest drops clean page cache above this many MiB (0 = off); see runnerpool-fc-runner.
@@ -55,10 +59,11 @@ U=rp-worker; UID_=2002
 IMAGE=${IMAGE:-localhost/gh-runner-omnilink:2.339.0}
 TOKEN_FILE=/etc/runnerpool/github.token
 LOG=/var/log/runnerpool/events.log
-OPTS=(--network slirp4netns:allow_host_loopback=false,enable_ipv6=false --dns 1.1.1.1 --dns 8.8.8.8
-      --cpus=3 --memory=5g --memory-swap=5g --pids-limit=768 --shm-size=512m
+BASE_OPTS=(--network slirp4netns:allow_host_loopback=false,enable_ipv6=false --dns 1.1.1.1 --dns 8.8.8.8
+           --pids-limit=768 --shm-size=512m
       --init --stop-signal=SIGINT --cap-drop=all --security-opt=no-new-privileges --security-opt=unmask=/proc/*
       --security-opt=seccomp=/etc/gh-runner/omnilink-seccomp.json)
+OPTS=("${BASE_OPTS[@]}" --cpus=3 --memory=5g --memory-swap=5g)
 
 install -d -m 755 /var/log/runnerpool
 ev() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" "$*" >> "$LOG"; }
@@ -99,12 +104,9 @@ with_spawn_lock() {
 }
 vm_running() { systemctl list-units --plain --no-legend 'rp-v-*.service' | awk '$3=="active"' | wc -l; }
 
-spawn_one() {
-  local name="rp-w-$(date +%H%M%S)-$RANDOM" t0; t0=$(date +%s.%N)
-  SPAWNED=$name
-  local body; body=$(jq -nc --arg n "$name" --arg l "$LABEL" '{name:$n, runner_group_id:1, labels:[$l], work_folder:"_work"}')
-  local jit; jit=$(gh POST /actions/runners/generate-jitconfig "$body" | jq -r .encoded_jit_config)
-  [ -n "$jit" ] && [ "$jit" != null ] || { echo "JIT config failed for $name" >&2; ev "spawn-failed $name"; return 1; }
+# start_container NAME JIT: the container worker unit for a registration that already exists.
+start_container() {
+  local name=$1 jit=$2 cpus=${3:-3} memory_mib=${4:-5120}
   install -d -m 700 -o $U -g $U /run/runnerpool
   local envf=/run/runnerpool/$name.env
   # The runner reads ACTIONS_RUNNER_INPUT_JITCONFIG itself: the credential never appears in a
@@ -114,12 +116,34 @@ spawn_one() {
     -p Delegate=yes -p Requires=user@$UID_.service -p After=user@$UID_.service -p TimeoutStopSec=90 \
     -p "ExecStopPost=+/usr/local/sbin/runnerpool _after $name" \
     --setenv=XDG_RUNTIME_DIR=/run/user/$UID_ --setenv=HOME=/home/$U --working-directory=/home/$U \
-    podman run --rm --name "$name" --env-file "$envf" "${OPTS[@]}" "$IMAGE" \
-      /bin/bash -c 'cp -a /opt/runner-template/. /runner/ && exec ./bin/Runner.Listener run'
+      podman run --rm --name "$name" --env-file "$envf" "${BASE_OPTS[@]}" --cpus="$cpus" --memory="${memory_mib}m" --memory-swap="${memory_mib}m" "$IMAGE" \
+      /bin/bash -c 'cp -a /opt/runner-template/. /runner/ && exec ./bin/Runner.Listener run' || { rm -f "$envf"; return 1; }
   # Runner.Listener is started directly (not via run.sh/run-helper.sh), so podman-init's
   # SIGINT reaches it and an idle worker deregisters and exits gracefully.
   for _ in $(seq 30); do asu podman container exists "$name" 2>/dev/null && break; sleep 1; done
   rm -f "$envf"
+}
+
+# start_vm NAME: the microVM worker unit; the JIT config is already in /run/runnerpool/NAME.jit.
+start_vm() {
+  local name=$1 cpus=${2:-$VM_VCPU} memory_mib=${3:-$((VM_MEM + 128))}
+  local guest_mib=$((memory_mib - 128))
+  [ "$cpus" -gt 0 ] && [ "$guest_mib" -gt 0 ] || { echo "VM launch requires positive CPU and memory commitments (128 MiB VMM reserve)" >&2; return 2; }
+  # KillMode=mixed: `systemctl stop` signals only the launcher, whose own teardown then
+  # stops the VM and removes the secret, jail and namespace without its helpers being killed.
+  systemd-run --quiet --unit="$name" --slice=runnerpool.slice -p TimeoutStopSec=30 -p KillMode=mixed \
+    --setenv=RP_JIT_FILE="/run/runnerpool/$name.jit" --setenv=RP_VM_TRIM_MB="$VM_TRIM_MB" \
+    --setenv=RP_VM_SCRATCH_ALLOC="$VM_SCRATCH_ALLOC" --setenv=RP_VM_NOSYNC="$VM_NOSYNC" --setenv=RP_VM_HUGEPAGES="$VM_HUGEPAGES" \
+    /usr/local/sbin/runnerpool-fc-runner jit "$cpus" "$guest_mib" "$VM_SCRATCH"
+}
+
+spawn_one() {
+  local name="rp-w-$(date +%H%M%S)-$RANDOM" t0; t0=$(date +%s.%N)
+  SPAWNED=$name
+  local body; body=$(jq -nc --arg n "$name" --arg l "$LABEL" --arg c "$RUNNER_CAPABILITIES" '{name:$n, runner_group_id:1, labels:([$l] + ($c | split(" ") | map(select(length > 0)))), work_folder:"_work"}')
+  local jit; jit=$(gh POST /actions/runners/generate-jitconfig "$body" | jq -r .encoded_jit_config)
+  [ -n "$jit" ] && [ "$jit" != null ] || { echo "JIT config failed for $name" >&2; ev "spawn-failed $name"; return 1; }
+  start_container "$name" "$jit"; unset jit
   ev "spawned $name"
   # Provisioning time (request -> GitHub lists the runner online), timed by its own unit so it
   # outlives this command.
@@ -130,19 +154,14 @@ spawn_one() {
 spawn_vm_one() { # a single-use microVM worker (Phase 1E); label defaults to LABEL_VM
   local label=$1 name="rp-v-$(date +%H%M%S)-$RANDOM" t0; t0=$(date +%s.%N)
   SPAWNED=$name
-  local body; body=$(jq -nc --arg n "$name" --arg l "$label" '{name:$n, runner_group_id:1, labels:[$l], work_folder:"_work"}')
+  local body; body=$(jq -nc --arg n "$name" --arg l "$label" --arg c "$RUNNER_CAPABILITIES" '{name:$n, runner_group_id:1, labels:([$l] + ($c | split(" ") | map(select(length > 0)))), work_folder:"_work"}')
   local jit; jit=$(gh POST /actions/runners/generate-jitconfig "$body" | jq -r .encoded_jit_config)
   [ -n "$jit" ] && [ "$jit" != null ] || { echo "JIT config failed for $name" >&2; ev "spawn-failed $name"; return 1; }
   install -d -m 700 /run/runnerpool
   # The launcher reads this root-only file and shreds it at once; the guest gets the config on
   # a one-time read-only drive, never on a command line or in the VM config.
   ( umask 077; printf %s "$jit" > "/run/runnerpool/$name.jit" ); unset jit
-  # KillMode=mixed: `systemctl stop` signals only the launcher, whose own teardown then
-  # stops the VM and removes the secret, jail and namespace without its helpers being killed.
-  systemd-run --quiet --unit="$name" --slice=runnerpool.slice -p TimeoutStopSec=30 -p KillMode=mixed \
-    --setenv=RP_JIT_FILE="/run/runnerpool/$name.jit" --setenv=RP_VM_TRIM_MB="$VM_TRIM_MB" \
-    --setenv=RP_VM_SCRATCH_ALLOC="$VM_SCRATCH_ALLOC" --setenv=RP_VM_NOSYNC="$VM_NOSYNC" --setenv=RP_VM_HUGEPAGES="$VM_HUGEPAGES" \
-    /usr/local/sbin/runnerpool-fc-runner jit "$VM_VCPU" "$VM_MEM" "$VM_SCRATCH"
+  start_vm "$name"
   ev "spawned-vm $name label=$label vcpu=$VM_VCPU mem=${VM_MEM}MiB scratch=${VM_SCRATCH}GiB trim_mb=$VM_TRIM_MB alloc=$VM_SCRATCH_ALLOC nosync=$VM_NOSYNC hugepages=$VM_HUGEPAGES"
   systemd-run --quiet --unit="rp-await-$name" --collect /usr/local/sbin/runnerpool _await "$name" "$t0"
   echo "started $name"
@@ -181,11 +200,37 @@ case "${1:-}" in
       for _ in $(seq "$n"); do spawn_vm_one "$label"; done
     }
     with_spawn_lock do_spawn_vm ;;
-  stop) # stop NAME — stop one worker (container rp-w-* or microVM rp-v-*) and remove its registration
+  launch) # launch container|vm NAME CPUS MEMORY_MIB — start one configured worker.
+    # The caller (root) wrote the JIT config to /run/runnerpool/NAME.jit (0600); it is consumed
+    # here. No GitHub calls and no cap check: runnerpoold owns capacity and registrations.
+    kind=${2:?container or vm}; name=${3:?worker name}; cpus=${4:?CPU commitment}; memory_mib=${5:?memory commitment MiB}
+    [[ "$cpus" =~ ^[1-9][0-9]*$ && "$memory_mib" =~ ^[1-9][0-9]*$ ]] || { echo "launch: CPU and memory commitments must be positive integers" >&2; exit 2; }
+    case "$kind:$name" in
+      container:rp-w-*|vm:rp-v-*) ;;
+      *) echo "launch: $kind worker names start with rp-w- (container) or rp-v- (vm)" >&2; exit 1 ;;
+    esac
+    [[ "$name" =~ ^rp-[wv]-[a-z][a-z0-9]{0,11}-[a-z][a-z0-9]{0,7}-[a-z0-9]{8}$ ]] ||
+      { echo "launch: $name is not a runnerpoold worker name" >&2; exit 1; }
+    f=/run/runnerpool/$name.jit
+    [ -f "$f" ] && [ ! -L "$f" ] && [ "$(stat -c %u:%a "$f")" = 0:600 ] ||
+      { echo "launch: $f missing, or not a root-owned 0600 file" >&2; exit 1; }
+    if systemctl is-active --quiet "$name.service"; then echo "launch: $name already running" >&2; exit 1; fi
+    t0=$(date +%s.%N)
+    case $kind in
+      container) systemctl start user@$UID_.service runnerpool-egress.service
+                 jit=$(cat "$f"); shred -u "$f"; start_container "$name" "$jit" "$cpus" "$memory_mib" || exit 1; unset jit ;;
+      vm)        start_vm "$name" "$cpus" "$memory_mib" || { shred -u "$f" 2>/dev/null; exit 1; } ;;  # the VM launcher shreds it
+    esac
+    ev "launched $kind $name (runnerpoold)"
+    systemd-run --quiet --unit="rp-await-$name" --collect /usr/local/sbin/runnerpool _await "$name" "$t0"
+    echo "started $name" ;;
+  stop-local) # stop-local NAME — stop one worker's unit; its registration is left to the caller
     name=${2:?worker name}; case "$name" in rp-w-*|rp-v-*) ;; *) echo "not a RunnerPool worker" >&2; exit 1;; esac
     case "$name" in rp-w-*) asu podman stop -t 20 "$name" >/dev/null 2>&1 || true;; esac
     t0=$(date +%s.%N); systemctl stop "$name.service" 2>/dev/null || true; systemctl reset-failed "$name.service" 2>/dev/null || true
-    ev "stopped $name stop_s=$(echo "$(date +%s.%N) - $t0" | bc)"
+    ev "stopped $name stop_s=$(echo "$(date +%s.%N) - $t0" | bc)" ;;
+  stop) # stop NAME — stop one worker (container rp-w-* or microVM rp-v-*) and remove its registration
+    name=${2:?worker name}; "$0" stop-local "$name"
     if [ -r "$TOKEN_FILE" ]; then
       runners_json | jq -r --arg n "$name" '.runners[] | select(.name==$n and (.busy|not)) | .id' |
         while read -r id; do gh DELETE "/actions/runners/$id" >/dev/null && echo "deleted runner $id" && ev "deregistered $id ($name)"; done
@@ -390,5 +435,5 @@ case "${1:-}" in
       done
     done
     ev "microbench end $tag" ;;
-  *) sed -n '2,32p' "$0"; exit 1 ;;
+  *) sed -n '2,34p' "$0"; exit 1 ;;
 esac
