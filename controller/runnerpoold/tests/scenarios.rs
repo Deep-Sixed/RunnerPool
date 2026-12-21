@@ -175,6 +175,40 @@ async fn a_unit_with_no_registration_at_all_is_stopped_after_the_timeout() {
 }
 
 #[tokio::test]
+async fn a_unit_running_a_job_is_kept_even_if_its_registration_is_missing() {
+    let w = World::new().await;
+    let mut c = w.controller("");
+    let name = "rp-w-p70a-ct-bbbbbbbb";
+    w.host.add_unit(name, UnitState::Running);
+    // GitHub reports a job running on the worker, but its runner list omits it.
+    let id = w.gh.queue(&[LABEL]);
+    {
+        let mut h = w.gh.hub();
+        let j = h.jobs.iter_mut().find(|j| j.id == id).unwrap();
+        j.status = "in_progress".into();
+        j.runner = Some(name.into());
+    }
+    w.clock.advance(300);
+    let p = c.tick().await;
+    assert!(!p.plan.actions.iter().any(|a| matches!(a, Action::Stop { .. })), "{:?}", p.plan.actions);
+    assert_eq!(p.plan.pools[0].busy, 1, "counted as busy, not as supply");
+    assert!(w.host.st().stops.is_empty());
+
+    // The job list cannot be read: unknown is not empty, so the worker is still kept.
+    w.gh.hub().fail_jobs = true;
+    w.clock.advance(15);
+    let p = c.tick().await;
+    assert!(!p.plan.actions.iter().any(|a| matches!(a, Action::Stop { .. })), "{:?}", p.plan.actions);
+
+    // The job finishes; the worker, still unregistered, is now stopped.
+    w.gh.hub().fail_jobs = false;
+    w.gh.hub().jobs.iter_mut().for_each(|j| j.status = "completed".into());
+    w.clock.advance(15);
+    let p = c.tick().await;
+    assert!(matches!(p.plan.actions.as_slice(), [Action::Stop { runner_id: None, reason: Reason::NeverOnline, .. }]));
+}
+
+#[tokio::test]
 async fn a_restarted_controller_adopts_workers_and_does_not_duplicate() {
     let w = World::new().await;
     let mut first = w.controller("");
@@ -276,6 +310,9 @@ async fn unknown_demand_holds_scaling_but_not_cleanup() {
     let mut c = w.controller("");
     w.gh.queue(&[LABEL]);
     w.host.add_unit("rp-w-p70a-ct-1111bbbb", UnitState::Running);
+    // Registered but offline: its stop deletes the registration first, which GitHub refuses
+    // for a busy runner, so it needs no job list. (An unregistered worker is kept instead.)
+    w.gh.add_runner("rp-w-p70a-ct-1111bbbb", "offline", false);
     w.gh.hub().fail_jobs = true;
     w.clock.advance(300);
     let p = c.tick().await;
