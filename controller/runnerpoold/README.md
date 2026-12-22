@@ -16,7 +16,7 @@ Every `poll_interval_s` (15 s by default):
 | Situation | Action |
 |---|---|
 | Queued jobs for a pool's label exceed its starting + idle workers | Register and launch, within the pool's `max` and the host `budget` |
-| Worker's runner not online `register_s` after the unit started | Stop it, delete its registration |
+| Worker's runner not online `register_s` after the unit started | Stop it, delete its registration. If it has no registration at all, keep it while GitHub lists it as running a job or the job list is unknown |
 | A job exceeds explicitly enabled `max_job_s` | Force stop only if `force_max_job = true`; duration starts at GitHub `started_at` |
 | Idle workers above `min_idle`, no demand for `scale_in_idle_s` | Delete the registration first; stop the worker only if that worked |
 | Registration of ours with no worker | Delete it (unless busy; then later) |
