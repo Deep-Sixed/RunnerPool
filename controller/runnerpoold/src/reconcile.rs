@@ -182,6 +182,12 @@ pub fn plan(cfg: &Config, obs: &Observation, mem: &mut Memory) -> Plan {
     let by_name: HashMap<&str, &GhRunner> = runners.iter().map(|r| (r.name.as_str(), r)).collect();
     let t = cfg.timeouts;
 
+    // Runners GitHub reports as running a job. A worker named here is never stopped for a
+    // missing registration: GitHub's runner list can lag or omit a runner mid-job.
+    let running_jobs: Option<HashSet<&str>> = obs.jobs.as_ref().map(|jobs| {
+        jobs.iter().filter(|j| j.status == "in_progress").filter_map(|j| j.runner_name.as_deref()).collect()
+    });
+
     // Classify our live workers.
     let mut workers: Vec<Worker> = Vec::new();
     for u in &live {
@@ -197,9 +203,23 @@ pub fn plan(cfg: &Config, obs: &Observation, mem: &mut Memory) -> Plan {
             _ => Phase::Starting,
         };
         let reason = match phase {
-            Phase::Starting if age >= t.register_s => {
-                Some(if runner.is_some() { Reason::WentOffline } else { Reason::NeverOnline })
-            }
+            Phase::Starting if age >= t.register_s => match (runner, &running_jobs) {
+                // Offline but registered: the stop deletes the registration first, and GitHub
+                // refuses that for a busy runner.
+                (Some(_), _) => Some(Reason::WentOffline),
+                // No registration to protect it: stop only if GitHub's job list is complete and
+                // names no running job on this worker.
+                (None, Some(running)) if running.contains(u.name.full.as_str()) => {
+                    p.notes.push(format!("{} has no registration but is running a job; kept", u.name.full));
+                    phase = Phase::Busy;
+                    None
+                }
+                (None, Some(_)) => Some(Reason::NeverOnline),
+                (None, None) => {
+                    p.notes.push(format!("{} has no registration and the job list is unknown; kept", u.name.full));
+                    None
+                }
+            },
             _ => None,
         };
         if let Some(reason) = reason {

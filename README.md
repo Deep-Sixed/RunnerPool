@@ -17,6 +17,58 @@ Here, **elastic** means the controller adds disposable workers when queued deman
 available capacity and retires them after the configured idle timeout, within concurrency and
 resource limits.
 
+## Lightweight architecture constraint
+
+RunnerPool must remain a lightweight, resource-efficient control plane for elastic, isolated,
+self-hosted GitHub Actions runner pools. It manages compute resources; it must not become a
+significant consumer of them. This is a permanent constraint; [AGENTS.md](AGENTS.md) carries
+it for coding agents.
+
+| Component | Direction |
+|---|---|
+| Controller | One compiled Rust binary |
+| Configuration | One simple TOML file |
+| State | Minimal local state; no external database |
+| Scheduling | Driven by the GitHub Actions queue |
+| Container isolation | Podman |
+| MicroVM isolation | Firecracker, optional |
+| Resource management | CPU, memory and worker admission limits |
+| Service management | Native systemd |
+| Observability | Structured logs through journald |
+| Dependencies | The absolute minimum |
+| Management UI | None |
+| Network services | No listening ports |
+
+Not part of RunnerPool: Kubernetes or Kubernetes-style abstractions; Redis, PostgreSQL or
+message brokers; web dashboards; additional daemons or background services; distributed
+scheduling or consensus; mandatory monitoring infrastructure; plugin frameworks or other
+abstraction layers without a concrete need.
+
+- Reuse existing host infrastructure wherever possible.
+- Prioritize correctness, security, predictable resource use, operational simplicity and
+  maintainability over new features.
+- Any architectural addition must show a concrete operational requirement and justify its
+  resource and maintenance cost. Significant scope expansion needs explicit owner approval.
+- The controller should use negligible resources when idle and leave the most CPU and memory
+  for CI workloads, but never at the expense of security, isolation or lifecycle correctness.
+
+Resource targets for the controller:
+
+| Metric | Target | Measured |
+|---|---|---|
+| Idle memory (RSS) | under 20 MiB | 10.0 MiB |
+| Average idle CPU | under 0.5 % of one logical core | 0.08 % |
+| Release binary size | under 10 MiB | 7.6 MiB |
+| Additional persistent daemons | 0 | 0 (`runnerpoold` itself only) |
+| Listening network ports | 0 | 0 |
+| External database dependencies | 0 | 0 |
+
+The idle figures were measured on P70 on 2026-12-22: `run --dry-run` with 15 s polling of the
+real GitHub API and the host's systemd, two pools, no jobs, over 180 s. CPU includes the
+`systemctl` calls it makes. The binary was the earlier test build installed there on
+2026-12-19, not current `main`; current `main` used 7.5 MiB in a local dry run without systemd.
+The size is that of a release build of `ea50e89`.
+
 ## Investigation tracks
 
 | # | Track | State |
@@ -27,7 +79,7 @@ resource limits.
 | 4 | Bounded pool implementation and benchmarks | **Done** for containers (1–4 workers, [w1–w4](docs/benchmarks/)) and microVMs (single jobs, [micro-benchmarks](docs/benchmarks/)) |
 | 5 | Failure recovery, cancellation, credential lifetime, isolation, resource exhaustion | **Partly done**: cleanup, egress and credential handling verified; cancellation and exhaustion not systematically tested |
 | 6 | Integration with existing projects | **Not started**: waits for the gates below |
-| 7 | Rust controller service | **In consolidation**: local implementation and regression checks only; no P70 or production qualification |
+| 7 | Rust controller service | **Merged**; start, restart and cleanup checked live on P70 with idle workers. Not in production ([status](#qualification-status)) |
 
 ## Security boundaries
 
@@ -35,24 +87,22 @@ Public-repository code must be treated as potentially untrusted. Do not execute 
 
 ## Qualification status
 
-**Checkpoint: 2026-12-20.** RunnerPool has passed trusted container qualification on Friday.
-The controller is installed there but stopped and disabled; installed qualification artifacts
-remain. No production runner routing was changed. Production activation has not been authorized.
-This table records the accepted PR #5 qualification baseline before this local PR #6
-consolidation; it is not qualification evidence for the consolidated source.
+**As of 2026-12-22.** The Rust controller is merged into `main` but is not running as a service
+on any host. Production runner routing is unchanged, and production activation has not been
+authorized.
 
-| Track | Status | Evidence / limitation |
-|---|---|---|
-| Rust controller tests | **Passed** | 22/22 tests; formatting, release build and `tests/check.sh` passed. |
-| Trusted container execution | **Passed** | OmniLink workflow [#50587508825](https://github.com/Deep-Sixed/OmniLink/actions/runs/50587508825) passed 1,171 tests on Friday. The experimental worker was reconciled and removed. |
-| Firecracker installation | **Complete** | Firecracker 1.18.0 and guest artifacts are installed on Friday. |
-| Firecracker functional qualification | **Blocked** | Friday's AppArmor policy denied the required unprivileged user namespace before VM creation. AppArmor restrictions were preserved. |
-| Firecracker lifecycle and memory admission | **Not qualified** | No VM launched on Friday, so controller-driven VM lifecycle and live memory admission remain unverified there. |
-| Production activation | **Not authorized** | Friday's controller is inactive and disabled; `VM_MAX=0`. Existing production runners remain separate. |
+| Check | Host | Status | Evidence / limitation |
+|---|---|---|---|
+| Controller tests | CI | **Passed** | Unit and scenario tests, formatting, Clippy and `tests/check.sh` run on every push. |
+| Container lifecycle | P70 | **Passed** 2026-12-21 | Revision `f0d379b`: worker online in 12 s with only its pool label, adopted after a controller restart, then retired with nothing left behind. The worker was idle; no job ran. |
+| MicroVM lifecycle | P70 | **Passed** 2026-12-21 | Same revision and steps: one VM admitted by the memory check, online in 15 s, adopted, retired with nothing left behind. The VM was idle; admission under memory pressure was not tested. |
+| Real job in a container | Friday | **Passed** 2026-12-20 | OmniLink workflow [#50587508825](https://github.com/Deep-Sixed/OmniLink/actions/runs/50587508825), 1,171 tests, on the earlier controller from PR #5. |
+| MicroVMs | Friday | **Blocked** | AppArmor denied the required unprivileged user namespace. Its restrictions were kept. |
+| Production activation | All | **Not authorized** | P70 was restored to its earlier state after the checks. |
 
 Historical P70 backend and benchmark evidence is recorded in the [Phase 1 log](docs/phase-1-log.md),
-[Phase 1E](docs/phase-1e-firecracker.md) and [benchmarks](docs/benchmarks/). Those results do
-not qualify Friday's Firecracker controller path.
+[Phase 1E](docs/phase-1e-firecracker.md) and [benchmarks](docs/benchmarks/). They
+predate the Rust controller.
 
 **Implemented** (`controller/`):
 
@@ -63,9 +113,9 @@ not qualify Friday's Firecracker controller path.
 - Host setup: users, resource caps, and outbound rules that allow public hosts only, for
   both worker uids.
 - MicroVM image build, launcher, and probes.
-- `runnerpoold` (Rust, [`controller/runnerpoold/`](controller/runnerpoold/)): the modular
-  controller candidate from PR #6. It is being consolidated and locally tested on a separate
-  branch; it has not been installed or qualified on P70.
+- `runnerpoold` (Rust, [`controller/runnerpoold/`](controller/runnerpoold/)): the
+  controller that is meant to replace `runnerpool autoscale`. It still uses `runnerpool` to
+  launch and stop workers.
 
 **Historical P70 backend tests** (see [the Phase 1 log](docs/phase-1-log.md),
 [Phase 1E](docs/phase-1e-firecracker.md) and [benchmarks](docs/benchmarks/)): 14 real
@@ -80,23 +130,18 @@ containers for trusted CI, microVMs for untrusted or higher-risk work.
 - Untrusted public pull requests stay on GitHub-hosted runners until the owner decides
   otherwise.
 - Moving OmniLink's production CI onto RunnerPool needs the owner's approval.
-- Cancellation and host/controller restarts during active jobs need further qualification.
-- Live Firecracker memory admission remains unqualified; the automated admission tests do
-  not establish safe VM capacity on a host.
+- The merged controller has not yet run a real job. Cancellation and host/controller restarts
+  during active jobs need further qualification.
+- Firecracker memory admission has allowed one VM live; refusing VMs under memory pressure is
+  covered only by automated tests, which do not establish safe VM capacity on a host.
 
-## Rust controller (consolidation)
+## Rust controller
 
-`runnerpoold` is the Rust control-plane candidate. It keeps the planner pure and separates
+`runnerpoold` is the Rust control plane. It keeps the planner pure and separates
 GitHub job/registration access from the systemd and Bash worker backend. Worker ownership is
 instance-qualified. Budgets and the singleton lock are host-local; fleet-wide capacity
 coordination is not implemented. Pool CPU and memory commitments are passed to the launcher,
 and Firecracker starts are deferred when host-memory telemetry does not show enough headroom.
-
-The consolidated source is under local review. Its tests and CI do not qualify a live service.
-The accepted December 20, 2026 trusted-container evidence in the table above predates this
-consolidation and remains historical evidence for that tested revision. Firecracker remains
-blocked by Friday's AppArmor restriction; no VM lifecycle or live VM memory-admission pass is
-claimed for this branch. Production routing and activation remain unchanged and unauthorized.
 
 See the [`runnerpoold` operator and build notes](controller/runnerpoold/README.md) and
 [ADR 0002](docs/adr/0002-controller-in-rust.md).
