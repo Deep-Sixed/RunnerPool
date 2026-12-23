@@ -1,7 +1,8 @@
 # ADR 0001: Worker isolation backend on P70
 
-**Status:** Accepted by the owner, 2026-12-19 (proposed 2026-12-17). The items that
-blocked acceptance are done; what remains is tuning, listed under *Follow-ups*.
+**Status:** Accepted by the owner, 2026-12-19 (proposed 2026-12-17). The architecture is
+decided. Admitting untrusted workloads to microVMs, and any production use, still depend
+on the validation under *Follow-up validation*; see *Scope of this acceptance*.
 
 ## Context
 
@@ -74,13 +75,28 @@ Jobs run 16–29 % slower when sharing the machine.
    most 4) once production is a RunnerPool bank**.
 2. **Untrusted or higher-risk workloads** (public pull requests, if ever allowed;
    coding agents running generated code): use **microVM workers (B)**, which have a
-   separate kernel and run under the jailer. B has passed four real jobs and the
-   comparison (see the evidence above). Untrusted public pull requests still stay on
-   GitHub-hosted runners until the owner explicitly decides to move them; accepting this
-   ADR does not change that.
-3. **Keep the interface backend-neutral:** one label per bank (`runnerpool-exp`,
+   separate kernel and run under the jailer. This covers QuorumGit's disposable agent
+   environments. B has passed four real jobs and the comparison (see the evidence above);
+   untrusted workloads are admitted only once the isolation and lifecycle validation under
+   *Follow-up validation* has passed. Until then, untrusted public pull requests stay on
+   GitHub-hosted runners, as the owner required.
+3. **MicroVM settings:** 4 GiB per VM by default (`VM_MEM=4096`); **at most 2 microVMs at
+   once** (`VM_MAX=2`; two fit the 12 GiB pool at about 8.7 GB); the memory balloon on;
+   the guest page-cache trim optional (`VM_TRIM_MB`, off by default).
+4. **Keep the interface backend-neutral:** one label per bank (`runnerpool-exp`,
    `runnerpool-vm`), `autoscale … container|vm`, and the same events, report and residue
    checks for both. More backends can be added later.
+
+## Scope of this acceptance
+
+Accepting this ADR settles the architecture only. It does not:
+
+- change production routing: OmniLink CI stays on its production runners
+  (`p70-omnilink`, `friday-omnilink`);
+- migrate any existing runner to RunnerPool;
+- admit untrusted pull requests or other untrusted workloads to any self-hosted worker.
+
+Each of those is a separate owner decision, taken after the relevant follow-up validation.
 
 ## The runner credential inside a worker
 
@@ -142,8 +158,15 @@ open, is limited to that one registration.
   processes (about 1.5×) and at fsync-heavy writes (4–7×), which explains the 22 % on
   the real job.
 
-## Follow-ups (do not block this decision)
+## Follow-up validation (after acceptance)
 
+Further optimization can proceed independently of this decision.
+
+- **Isolation and lifecycle validation**, required before any untrusted workload: escape
+  and reach tests against P70's services, the LAN and Tailscale; cancellation, failure
+  recovery, credential lifetime and resource exhaustion; residue after each.
+- **Two concurrent microVMs on a real workload:** the egress check ran two VMs at once, but
+  no real jobs have run in two VMs together.
 - **Disk-write cost:** Firecracker's async (io_uring) block engine gave no clear gain
   (1 GiB fsync write 6.21 s against 7.76 s, overlapping ranges; small files unchanged), so
   the default engine stays. A pre-allocated scratch disk (fallocated or zero-filled) gave
@@ -160,5 +183,7 @@ open, is limited to that one registration.
   unchanged, so `VM_HUGEPAGES` stays `None` and no real job was run with it.
 - **MicroVM memory gap:** about 1.1 GB above a container at peak; the cache trim
   (`VM_TRIM_MB`) stays opt-in until its run-time cost is measured with production idle.
-- **Fully idle benchmark:** repeat the three-round micro-benchmark with production idle
-  for clean final numbers.
+- **Fully idle comparative benchmarks:** repeat the three-round micro-benchmark and a real
+  job with P70's production runner idle throughout. The measurements so far ran under
+  mixed production load.
+- **QuorumGit integration:** run its disposable agent environments in microVM workers.
