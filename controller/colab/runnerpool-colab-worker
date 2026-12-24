@@ -1,0 +1,550 @@
+#!/usr/bin/env python3
+"""runnerpool-colab-worker — transient systemd unit supervisor for one disposable
+GitHub Actions JIT runner hosted on a reusable Google Colab CPU runtime.
+
+Design & security invariants:
+- Standard library only (zero pip/venv dependencies on the host).
+- Receives RP_JIT_FILE and RP_COLAB_FILE (root-only 0600 files), reads and immediately
+  overwrites + unlinks both before opening any network connection.
+- Never receives Google OAuth2/ADC credentials; only the short-lived Colab runtime proxy
+  token and single-use GitHub JIT token reach this process, and neither is ever logged or
+  placed on any command line.
+- Starts its own Jupyter kernel on the shared Colab runtime so multiple workers run truly
+  concurrently, and deletes ONLY its own kernel on exit (the Rust controller owns the VM).
+- Creates a fresh unprivileged Linux user (rp-w<seq>) with 0700 home/runner/tmp, shreds the
+  remote .jit file before exec'ing Runner.Listener with ACTIONS_RUNNER_INPUT_JITCONFIG, and
+  unconditionally wipes all processes, home files, and the Linux user on exit or SIGTERM.
+"""
+
+from __future__ import annotations
+
+import base64
+import datetime
+import hashlib
+import json
+import os
+import re
+import signal
+import socket
+import ssl
+import stat
+import struct
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+CLIENT_AGENT = "colab-cli"
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+USER_RE = re.compile(r"^rp-w[0-9]{1,12}$")
+VER_RE = re.compile(r"^[0-9]+(\.[0-9]+){1,3}$")
+
+
+def log(msg: str) -> None:
+    ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    print(f"{ts} runnerpool-colab-worker: {msg}", file=sys.stderr, flush=True)
+
+
+def read_and_shred_secret(path: str) -> str:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError(f"secret path is not a regular file: {path}")
+        if st.st_uid != os.geteuid():
+            raise RuntimeError(f"secret file owner mismatch on {path}")
+        mode = stat.S_IMODE(st.st_mode)
+        if mode & 0o077 != 0 or mode & 0o400 == 0:
+            raise RuntimeError(f"secret file permissions too open ({oct(mode)}): {path}")
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
+            fd = -1
+            data = f.read().strip()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            sz = os.path.getsize(path)
+            with open(path, "r+b") as f:
+                f.write(b"\x00" * sz)
+                f.flush()
+                os.fsync(f.fileno())
+        except OSError:
+            pass
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    if not data:
+        raise RuntimeError(f"secret file is empty: {path}")
+    return data
+
+
+def proxy_http(
+    proxy_url: str,
+    proxy_token: str,
+    method: str,
+    path: str,
+    body: dict | None = None,
+    timeout: float = 30.0,
+) -> tuple[int, str]:
+    url = proxy_url.rstrip("/") + path
+    headers = {
+        "Accept": "application/json",
+        "X-Colab-Client-Agent": CLIENT_AGENT,
+        "X-Colab-Runtime-Proxy-Token": proxy_token,
+    }
+    raw = None
+    if body is not None:
+        raw = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    elif method in ("POST", "PUT", "PATCH"):
+        raw = b"{}"
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=raw, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8", errors="replace")
+
+
+class SimpleWebSocket:
+    """Minimal RFC 6455 client over stdlib socket/ssl."""
+
+    def __init__(self, sock: socket.socket) -> None:
+        self.sock = sock
+        self.closed = False
+
+    @classmethod
+    def connect(cls, url: str, headers: dict[str, str], timeout: float = 30.0) -> "SimpleWebSocket":
+        parsed = urllib.parse.urlparse(url)
+        use_tls = parsed.scheme == "wss"
+        if parsed.scheme not in ("ws", "wss"):
+            raise ValueError(f"unsupported WebSocket scheme: {parsed.scheme}")
+        host = parsed.hostname
+        if not host:
+            raise ValueError("WebSocket URL missing hostname")
+        port = parsed.port or (443 if use_tls else 80)
+        target = parsed.path or "/"
+        if parsed.query:
+            target += "?" + parsed.query
+
+        raw_sock = socket.create_connection((host, port), timeout=timeout)
+        sock: socket.socket
+        if use_tls:
+            ctx = ssl.create_default_context()
+            sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+        else:
+            sock = raw_sock
+
+        try:
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            host_hdr = host if (port == (443 if use_tls else 80)) else f"{host}:{port}"
+            req_lines = [
+                f"GET {target} HTTP/1.1",
+                f"Host: {host_hdr}",
+                "Upgrade: websocket",
+                "Connection: Upgrade",
+                f"Sec-WebSocket-Key: {key}",
+                "Sec-WebSocket-Version: 13",
+            ]
+            for k, v in headers.items():
+                req_lines.append(f"{k}: {v}")
+            req_lines.append("\r\n")
+            sock.sendall("\r\n".join(req_lines).encode("utf-8"))
+
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise RuntimeError("EOF during WebSocket handshake")
+                buf += chunk
+                if len(buf) > 65536:
+                    raise RuntimeError("WebSocket handshake headers too large")
+            head, _rest = buf.split(b"\r\n\r\n", 1)
+            lines = head.decode("iso-8859-1").split("\r\n")
+            if not lines or " 101 " not in lines[0]:
+                raise RuntimeError(f"WebSocket handshake rejected: {lines[0] if lines else 'empty'}")
+            resp_headers = {}
+            for line in lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    resp_headers[k.strip().lower()] = v.strip()
+            expected = base64.b64encode(hashlib.sha1((key + WS_GUID).encode("ascii")).digest()).decode("ascii")
+            if resp_headers.get("sec-websocket-accept") != expected:
+                raise RuntimeError("WebSocket handshake accept mismatch")
+            return cls(sock)
+        except Exception:
+            sock.close()
+            raise
+
+    def _recv_exact(self, n: int) -> bytes:
+        out = bytearray()
+        while len(out) < n:
+            chunk = self.sock.recv(n - len(out))
+            if not chunk:
+                raise EOFError("WebSocket connection closed")
+            out.extend(chunk)
+        return bytes(out)
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        header = bytearray([0x80 | (opcode & 0x0F)])
+        length = len(payload)
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+        mask = os.urandom(4)
+        header.extend(mask)
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+        self.sock.sendall(bytes(header) + masked)
+
+    def send_text(self, text: str) -> None:
+        self._send_frame(0x1, text.encode("utf-8"))
+
+    def recv_text(self, timeout: float = 1.0) -> str | None:
+        self.sock.settimeout(timeout)
+        fragments: list[bytes] = []
+        while True:
+            try:
+                b1, b2 = self._recv_exact(2)
+            except socket.timeout:
+                if not fragments:
+                    return None
+                continue
+            fin = (b1 & 0x80) != 0
+            opcode = b1 & 0x0F
+            masked = (b2 & 0x80) != 0
+            length = b2 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._recv_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._recv_exact(8))[0]
+            mask = self._recv_exact(4) if masked else b""
+            data = self._recv_exact(length) if length else b""
+            if masked:
+                data = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+            if opcode == 0x8:  # close
+                self.closed = True
+                try:
+                    self._send_frame(0x8, b"")
+                except OSError:
+                    pass
+                raise EOFError("WebSocket closed by server")
+            if opcode == 0x9:  # ping
+                self._send_frame(0xA, data)
+                continue
+            if opcode == 0xA:  # pong
+                continue
+            if opcode in (0x0, 0x1, 0x2):
+                fragments.append(data)
+                if fin:
+                    return b"".join(fragments).decode("utf-8", errors="replace")
+
+    def close(self) -> None:
+        if not self.closed:
+            self.closed = True
+            try:
+                self._send_frame(0x8, b"")
+            except OSError:
+                pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def build_remote_worker_script(unix_user: str, runner_version: str, jit_b64: str) -> str:
+    """Python code executed on the worker's dedicated Jupyter kernel inside the Colab VM."""
+    return f"""
+import base64, fcntl, os, pwd, shutil, signal, subprocess, sys, time
+
+UNIX_USER = {unix_user!r}
+RUNNER_VER = {runner_version!r}
+JIT_B64 = {jit_b64!r}
+
+def rlog(m):
+    print(f"[rp-colab {{UNIX_USER}}] {{m}}", file=sys.stderr, flush=True)
+
+def ensure_template():
+    tmpl = "/opt/runner-template"
+    lock_path = "/var/lock/rp-runner-template.lock"
+    os.makedirs("/var/lock", exist_ok=True)
+    with open(lock_path, "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        if not os.path.isfile(os.path.join(tmpl, "bin", "Runner.Listener")):
+            tmp_dir = f"/opt/runner-template.tmp.{{os.getpid()}}"
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            os.makedirs(tmp_dir, exist_ok=True)
+            tgz = f"/tmp/actions-runner-{{os.getpid()}}.tar.gz"
+            url = f"https://github.com/actions/runner/releases/download/v{{RUNNER_VER}}/actions-runner-linux-x64-{{RUNNER_VER}}.tar.gz"
+            try:
+                subprocess.run(["curl", "-fsSL", "--retry", "3", "-o", tgz, url], check=True)
+                subprocess.run(["tar", "-xzf", tgz, "-C", tmp_dir], check=True)
+                if os.path.isdir(tmpl):
+                    shutil.rmtree(tmpl, ignore_errors=True)
+                os.rename(tmp_dir, tmpl)
+            finally:
+                if os.path.exists(tgz):
+                    os.remove(tgz)
+                if os.path.isdir(tmp_dir):
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+
+def cleanup_user():
+    for sig in ("-TERM", "-KILL"):
+        subprocess.run(["pkill", sig, "-u", UNIX_USER], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(0.3)
+    home = f"/home/{{UNIX_USER}}"
+    if os.path.exists(home):
+        shutil.rmtree(home, ignore_errors=True)
+    subprocess.run(["userdel", "-f", UNIX_USER], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+proc = None
+rc = 1
+try:
+    ensure_template()
+    # Defensive pre-clean if an interrupted run left the user behind.
+    if subprocess.run(["id", "-u", UNIX_USER], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+        cleanup_user()
+    subprocess.run(["useradd", "-m", "-s", "/bin/bash", UNIX_USER], check=True)
+    home = f"/home/{{UNIX_USER}}"
+    rdir = f"{{home}}/runner"
+    tdir = f"{{home}}/tmp"
+    os.chmod(home, 0o700)
+    subprocess.run(["cp", "-a", "/opt/runner-template", rdir], check=True)
+    os.makedirs(tdir, exist_ok=True)
+    os.chmod(rdir, 0o700)
+    os.chmod(tdir, 0o700)
+    jit_path = f"{{home}}/.jit"
+    fd = os.open(jit_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(base64.b64decode(JIT_B64))
+    launch_sh = f"{{home}}/launch.sh"
+    with open(launch_sh, "w", encoding="utf-8") as f:
+        f.write(
+            "#!/bin/bash\\n"
+            "set -euo pipefail\\n"
+            f"export HOME={{home}}\\n"
+            f"export TMPDIR={{tdir}}\\n"
+            "export RUNNER_ALLOW_RUNASROOT=0\\n"
+            f"cd {{rdir}}\\n"
+            f"ACTIONS_RUNNER_INPUT_JITCONFIG=$(cat {{jit_path}})\\n"
+            "export ACTIONS_RUNNER_INPUT_JITCONFIG\\n"
+            f"shred -u {{jit_path}} 2>/dev/null || rm -f {{jit_path}}\\n"
+            "exec ./bin/Runner.Listener run\\n"
+        )
+    os.chmod(launch_sh, 0o700)
+    pw = pwd.getpwnam(UNIX_USER)
+    for root, dirs, files in os.walk(home):
+        os.chown(root, pw.pw_uid, pw.pw_gid)
+        for d in dirs:
+            os.lchown(os.path.join(root, d), pw.pw_uid, pw.pw_gid)
+        for fn in files:
+            os.lchown(os.path.join(root, fn), pw.pw_uid, pw.pw_gid)
+    rlog("starting disposable Runner.Listener")
+    proc = subprocess.Popen(
+        ["su", "-s", "/bin/bash", UNIX_USER, "-c", launch_sh],
+        start_new_session=True,
+    )
+    rc = proc.wait()
+    rlog(f"Runner.Listener exited rc={{rc}}")
+except KeyboardInterrupt:
+    rlog("interrupt received; stopping Runner.Listener")
+    if proc is not None and proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGINT)
+            proc.wait(timeout=15)
+        except Exception:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except Exception:
+                pass
+    rc = 143
+finally:
+    if proc is not None and proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except Exception:
+            pass
+    cleanup_user()
+    rlog("user cleanup complete")
+if rc != 0:
+    raise SystemExit(rc)
+"""
+
+
+def main() -> int:
+    jit_file = os.environ.get("RP_JIT_FILE")
+    colab_file = os.environ.get("RP_COLAB_FILE")
+    if not jit_file or not colab_file:
+        log("RP_JIT_FILE and RP_COLAB_FILE must be set")
+        return 2
+
+    jit = read_and_shred_secret(jit_file)
+    meta = json.loads(read_and_shred_secret(colab_file))
+    proxy_url = str(meta["proxy_url"])
+    proxy_token = str(meta["proxy_token"])
+    unix_user = str(meta["unix_user"])
+    runner_version = str(meta["runner_version"])
+    endpoint = str(meta.get("endpoint", "?"))
+    worker_name = str(meta.get("worker_name", "?"))
+
+    if not USER_RE.match(unix_user):
+        log(f"refusing invalid unix_user {unix_user!r}")
+        return 2
+    if not VER_RE.match(runner_version):
+        log(f"refusing invalid runner_version {runner_version!r}")
+        return 2
+
+    stop_requested = False
+
+    def handle_signal(signum, _frame):
+        nonlocal stop_requested
+        stop_requested = True
+
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
+
+    # Start a dedicated Jupyter kernel for this worker so sibling workers run concurrently.
+    kernel_id: str | None = None
+    for attempt in range(3):
+        status, body = proxy_http(proxy_url, proxy_token, "POST", "/api/kernels", {"name": "python3"})
+        if 200 <= status < 300:
+            kernel_id = json.loads(body)["id"]
+            break
+        if attempt < 2:
+            time.sleep(2.0)
+        else:
+            log(f"failed to start kernel on {endpoint}: HTTP {status}")
+            return 1
+
+    assert kernel_id is not None
+    session_id = uuid.uuid4().hex
+    parsed = urllib.parse.urlparse(proxy_url)
+    ws_scheme = "wss" if parsed.scheme == "https" else "ws"
+    ws_url = (
+        f"{ws_scheme}://{parsed.netloc}/api/kernels/{kernel_id}/channels"
+        f"?session_id={session_id}&colab-runtime-proxy-token={urllib.parse.quote(proxy_token, safe='')}"
+    )
+    ws_headers = {
+        "X-Colab-Client-Agent": CLIENT_AGENT,
+        "X-Colab-Runtime-Proxy-Token": proxy_token,
+    }
+
+    ws: SimpleWebSocket | None = None
+    exit_code = 1
+    try:
+        for attempt in range(3):
+            try:
+                ws = SimpleWebSocket.connect(ws_url, ws_headers, timeout=30.0)
+                break
+            except Exception as e:
+                if attempt < 2:
+                    log(f"WebSocket handshake retry {attempt + 1}/3 on {endpoint}: {e}")
+                    time.sleep(2.0)
+                else:
+                    log(f"WebSocket handshake failed on {endpoint}: {e}")
+                    return 1
+        assert ws is not None
+        log(f"connected worker={worker_name} endpoint={endpoint} user={unix_user} kernel={kernel_id}")
+
+        msg_id = uuid.uuid4().hex
+        code = build_remote_worker_script(
+            unix_user=unix_user,
+            runner_version=runner_version,
+            jit_b64=base64.b64encode(jit.encode("utf-8")).decode("ascii"),
+        )
+        del jit  # clear plaintext reference once encoded into the execute payload
+        req_msg = {
+            "header": {
+                "msg_id": msg_id,
+                "username": "runnerpool",
+                "session": session_id,
+                "date": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "msg_type": "execute_request",
+                "version": "5.3",
+            },
+            "parent_header": {},
+            "metadata": {},
+            "content": {
+                "code": code,
+                "silent": False,
+                "store_history": False,
+                "user_expressions": {},
+                "allow_stdin": False,
+                "stop_on_error": True,
+            },
+            "buffers": [],
+            "channel": "shell",
+        }
+        del code
+        ws.send_text(json.dumps(req_msg))
+        del req_msg
+
+        interrupted = False
+        interrupt_deadline: float | None = None
+        reply_status: str | None = None
+        got_idle = False
+
+        while True:
+            if stop_requested and not interrupted:
+                interrupted = True
+                interrupt_deadline = time.monotonic() + 25.0
+                log(f"signal received; interrupting kernel {kernel_id} on {endpoint}")
+                proxy_http(proxy_url, proxy_token, "POST", f"/api/kernels/{kernel_id}/interrupt")
+            if interrupt_deadline is not None and time.monotonic() > interrupt_deadline:
+                log(f"interrupt cleanup wait timed out on {endpoint}")
+                exit_code = 143
+                break
+            try:
+                raw = ws.recv_text(timeout=1.0)
+            except EOFError:
+                log(f"WebSocket closed on {endpoint}")
+                break
+            if raw is None:
+                continue
+            try:
+                msg = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if msg.get("parent_header", {}).get("msg_id") != msg_id:
+                continue
+            mtype = msg.get("header", {}).get("msg_type")
+            content = msg.get("content", {})
+            if mtype == "stream":
+                text = content.get("text", "")
+                if text:
+                    sys.stderr.write(text)
+                    sys.stderr.flush()
+            elif mtype == "error":
+                ename = content.get("ename", "Error")
+                evalue = content.get("evalue", "")
+                log(f"remote error: {ename}: {evalue}")
+                reply_status = "error"
+            elif mtype == "execute_reply":
+                reply_status = content.get("status", "error")
+            elif mtype == "status" and content.get("execution_state") == "idle":
+                got_idle = True
+            if got_idle and reply_status is not None:
+                exit_code = 0 if reply_status == "ok" else 1
+                break
+    finally:
+        if ws is not None:
+            ws.close()
+        # Shut down ONLY this worker's kernel; the Rust controller owns the Colab VM lifecycle.
+        try:
+            proxy_http(proxy_url, proxy_token, "DELETE", f"/api/kernels/{kernel_id}", timeout=15.0)
+        except Exception as e:
+            log(f"kernel cleanup warning ({kernel_id}): {e}")
+    return exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

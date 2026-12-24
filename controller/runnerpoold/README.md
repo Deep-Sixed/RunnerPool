@@ -29,9 +29,9 @@ Safety rules:
   repository's runner list is incomplete, nothing is started, stopped or deregistered for it. If
   its job queue can't be read, its pools neither grow nor shrink. Other repositories carry on.
 - **Starting workers count as supply**, so a job seen on several passes gets one worker.
-- **Only owned workers are touched.** Names are `rp-<w|v>-<instance>-<pool>-<id>`. Workers
-  from `runnerpool spawn` (`rp-w-HHMMSS-N`), other instances and production runners are
-  counted against caps but never stopped or deregistered.
+- **Only owned workers are touched.** Names are `rp-<w|v|c>-<instance>-<pool>-<id>`. Workers
+  from `runnerpool spawn` (`rp-w-HHMMSS-N`), other instances, production runners and personal
+  Colab browser sessions are counted against caps where applicable but never stopped or deregistered.
 - **Restarts lose nothing.** State is rebuilt from systemd and GitHub every pass. Workers
   are systemd units of their own and keep running while the controller is down.
 - **The JIT config never touches a command line or a log**: it goes to a root-only 0600
@@ -67,14 +67,16 @@ unknown, so nothing is started or stopped until it resets.
 
 | File | Role |
 |---|---|
-| `src/reconcile.rs` | The planner: observation in, actions out |
+| `src/reconcile.rs` | The planner: observation in, actions out (local-first + Colab overflow) |
 | `src/controller.rs` | Observe, plan, act; the service loop |
 | `src/forge.rs` | `Forge` trait (job source and runner registry) and the GitHub REST client |
-| `src/backend.rs` | `Backend` trait and the systemd + bash-launcher implementation |
+| `src/backend.rs` | `Backend` trait and the systemd + launcher implementation |
+| `src/colab.rs` | Optional Google Colab Tunnel API client, OAuth2 refresh, and durable runtime manager |
 | `src/config.rs` | TOML config and its validation |
 | `src/model.rs` | Worker names, units, runners, secrets |
 | `tests/scenarios.rs` | End-to-end scenarios: fake GitHub over HTTP, simulated host |
 | `tests/multi_repo.rs` | The same with several repositories |
+| `tests/colab.rs` | Local-first overflow, runtime reuse/drain, CCU floor, and throttle circuit-breaker scenarios |
 
 A second job source (QuorumGit) implements `Forge`; another worker backend implements
 `Backend`. Reconciliation does not change.
@@ -98,6 +100,23 @@ VM admission always reads Linux `MemAvailable`. Windows free-memory telemetry is
 disabled by default with `windows_memory_telemetry = false`; enable it only where
 `powershell.exe` interop is deliberately available. With WSL interop disabled, Linux telemetry
 remains the admission source and reflects the WSL VM memory limit.
+
+## Optional Google Colab CPU overflow
+
+Add a `[colab]` section and one or more `kind = "colab"` pools to absorb burst demand when
+local containers/microVMs are saturated ([ADR 0003](../../docs/adr/0003-colab-cpu-backend-feasibility.md)):
+
+- **Local first:** a `kind = "colab"` pool may share `(repo, label)` (with identical
+  `capabilities`) with one local pool; local workers are planned first and Colab launches
+  strictly for `queued - local_absorbed`. `min_idle` is always `0`.
+- **Decoupled lifecycle:** Colab runtimes (`standard` or `highmem`) are reused across
+  disposable single-job UID-isolated JIT runners (`rp-w<seq>`) while demand persists, then
+  unassigned automatically once idle past `idle_drain_s` or past `max_runtime_s` without
+  interrupting active jobs.
+- **Safety:** zero-retry `assign` with `throttle_cooldown_s` circuit breaker on HTTP 503/412,
+  strict positive `min_compute_units` balance floor, fail-closed `unknown != empty` inventory
+  check, durable `0600` owned-endpoint state (personal browser sessions are never touched),
+  and host-only `0400`/`0600` Google OAuth2 credentials that never enter worker units or VMs.
 
 ## Build and test
 

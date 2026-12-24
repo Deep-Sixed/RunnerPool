@@ -4,13 +4,26 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
+use crate::colab::{ColabError, ColabManager, ColabSnapshot};
+use crate::config::Pool;
 use crate::model::{Kind, Secret, Unit, UnitState, WorkerName};
+
+#[derive(Debug, Error)]
+pub enum LaunchError {
+    /// Provider refused runtime allocation (HTTP 503/412). Zero retries; trip circuit breaker.
+    #[error("provider throttled (HTTP {status}): {detail}")]
+    Throttled { status: u16, detail: String },
+    #[error(transparent)]
+    Other(#[from] anyhow::Error),
+}
 
 #[allow(async_fn_in_trait)]
 pub trait Backend {
@@ -18,20 +31,19 @@ pub trait Backend {
     async fn list(&self) -> Result<Vec<Unit>>;
     /// Starts one worker for a registration. On error the caller deletes the registration;
     /// if a unit was started anyway, reconciliation stops it once it fails to come online.
-    async fn launch(
-        &self,
-        kind: Kind,
-        name: &WorkerName,
-        jit: &Secret,
-        repo: &str,
-        cpus: u32,
-        memory_mib: u64,
-    ) -> Result<()>;
+    async fn launch(&self, pool: &Pool, name: &WorkerName, jit: &Secret, now: u64) -> Result<(), LaunchError>;
     /// Stops a worker and waits for its teardown.
     async fn stop(&self, name: &WorkerName) -> Result<()>;
     /// Forgets a failed unit's record.
     async fn reset_failed(&self, name: &WorkerName) -> Result<()>;
     async fn vm_memory_snapshot(&self) -> Result<Option<VmMemorySnapshot>>;
+    /// Colab account & owned-runtime snapshot. `Ok(None)` when Colab is not configured;
+    /// `Err` fails closed (`unknown != empty`). When `read_only` is `true`, no state is written.
+    async fn colab_snapshot(&self, live_units: &[Unit], now: u64, read_only: bool) -> Result<Option<ColabSnapshot>>;
+    /// Persists the Colab allocation cooldown deadline across restarts.
+    async fn record_colab_throttle(&self, until: u64) -> Result<()>;
+    /// Unassigns one owned Colab runtime once it has zero live workers.
+    async fn drain_colab_runtime(&self, endpoint: &str) -> Result<()>;
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -53,6 +65,7 @@ pub struct Systemd {
     pub launcher: PathBuf,
     pub secret_dir: PathBuf,
     pub windows_memory_telemetry: bool,
+    pub colab: Option<Arc<ColabManager>>,
 }
 
 /// Longest a launcher or systemctl call may take; the container launcher waits up to 30 s for
@@ -129,7 +142,11 @@ impl Systemd {
         self.secret_dir.join(format!("{}.jit", name.full))
     }
 
-    async fn write_secret(path: &Path, jit: &Secret) -> Result<()> {
+    fn colab_path(&self, name: &WorkerName) -> PathBuf {
+        self.secret_dir.join(format!("{}.colab", name.full))
+    }
+
+    async fn write_secret(path: &Path, content: &[u8]) -> Result<()> {
         let mut f = tokio::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -137,7 +154,7 @@ impl Systemd {
             .open(path)
             .await
             .with_context(|| format!("creating {}", path.display()))?;
-        f.write_all(jit.expose().as_bytes()).await?;
+        f.write_all(content).await?;
         f.sync_all().await?;
         Ok(())
     }
@@ -154,6 +171,7 @@ impl Backend for Systemd {
                 "--full",
                 "rp-w-*.service",
                 "rp-v-*.service",
+                "rp-c-*.service",
             ]),
             "systemctl list-units",
         )
@@ -172,27 +190,66 @@ impl Backend for Systemd {
         parse_show(&shown)
     }
 
-    async fn launch(
-        &self,
-        kind: Kind,
-        name: &WorkerName,
-        jit: &Secret,
-        repo: &str,
-        cpus: u32,
-        memory_mib: u64,
-    ) -> Result<()> {
-        tokio::fs::create_dir_all(&self.secret_dir).await?;
-        tokio::fs::set_permissions(&self.secret_dir, std::fs::Permissions::from_mode(0o700)).await?;
+    async fn launch(&self, pool: &Pool, name: &WorkerName, jit: &Secret, now: u64) -> Result<(), LaunchError> {
+        tokio::fs::create_dir_all(&self.secret_dir).await.map_err(anyhow::Error::from)?;
+        tokio::fs::set_permissions(&self.secret_dir, std::fs::Permissions::from_mode(0o700))
+            .await
+            .map_err(anyhow::Error::from)?;
+
+        if pool.kind == Kind::Colab {
+            let mgr = self
+                .colab
+                .as_ref()
+                .ok_or_else(|| LaunchError::Other(anyhow::anyhow!("colab backend is not configured")))?;
+            let lease = mgr.allocate_worker_slot(pool, &name.full, now).await.map_err(|e| match e {
+                ColabError::Throttled(status, detail) => LaunchError::Throttled { status, detail },
+                other => LaunchError::Other(other.into()),
+            })?;
+            let jit_path = self.jit_path(name);
+            let colab_path = self.colab_path(name);
+            let colab_payload = serde_json::json!({
+                "endpoint": lease.endpoint,
+                "proxy_url": lease.proxy_url,
+                "proxy_token": lease.proxy_token.expose(),
+                "unix_user": lease.unix_user,
+                "runner_version": lease.runner_version,
+                "worker_name": name.full,
+            });
+            let write_res = async {
+                Self::write_secret(&jit_path, jit.expose().as_bytes()).await?;
+                Self::write_secret(&colab_path, colab_payload.to_string().as_bytes()).await?;
+                Ok::<(), anyhow::Error>(())
+            }
+            .await;
+            if let Err(e) = write_res {
+                let _ = tokio::fs::remove_file(&jit_path).await;
+                let _ = tokio::fs::remove_file(&colab_path).await;
+                let _ = mgr.release_worker_slot(&name.full).await;
+                return Err(LaunchError::Other(e));
+            }
+            let args = launch_args(Kind::Colab, name, &pool.repo, 0, 0);
+            let mut cmd = Command::new(&self.launcher);
+            cmd.args(&args).env("RP_COLAB_HELPER", &mgr.config().worker_helper);
+            let res = run(&mut cmd, "runnerpool launch colab").await;
+            if let Err(e) = res {
+                let _ = tokio::fs::remove_file(&jit_path).await;
+                let _ = tokio::fs::remove_file(&colab_path).await;
+                let _ = mgr.release_worker_slot(&name.full).await;
+                return Err(LaunchError::Other(e));
+            }
+            return Ok(());
+        }
+
         let path = self.jit_path(name);
-        Self::write_secret(&path, jit).await?;
+        Self::write_secret(&path, jit.expose().as_bytes()).await?;
         // The launcher consumes (shreds) the file; its name, not its content, is on the
         // command line.
-        let args = launch_args(kind, name, repo, cpus, memory_mib);
+        let args = launch_args(pool.kind, name, &pool.repo, pool.cpus, pool.memory_mib);
         let res = run(Command::new(&self.launcher).args(&args), "runnerpool launch").await;
         if res.is_err() {
             let _ = tokio::fs::remove_file(&path).await;
         }
-        res.map(|_| ())
+        res.map(|_| ()).map_err(LaunchError::Other)
     }
 
     async fn stop(&self, name: &WorkerName) -> Result<()> {
@@ -261,6 +318,33 @@ impl Backend for Systemd {
         }
         Ok(Some(VmMemorySnapshot { linux_available_bytes, windows_available_bytes, cgroup_used_bytes, cgroup_count }))
     }
+
+    async fn colab_snapshot(&self, live_units: &[Unit], now: u64, read_only: bool) -> Result<Option<ColabSnapshot>> {
+        let Some(mgr) = self.colab.as_ref() else {
+            return Ok(None);
+        };
+        Ok(Some(mgr.snapshot(live_units, now, read_only).await?))
+    }
+
+    async fn record_colab_throttle(&self, until: u64) -> Result<()> {
+        let Some(mgr) = self.colab.as_ref() else {
+            return Ok(());
+        };
+        mgr.record_throttle(until).await?;
+        Ok(())
+    }
+
+    async fn drain_colab_runtime(&self, endpoint: &str) -> Result<()> {
+        let Some(mgr) = self.colab.as_ref() else {
+            return Ok(());
+        };
+        let live = self.list().await?;
+        let drained = mgr.drain_runtime(endpoint, &live).await?;
+        if !drained {
+            bail!("colab runtime {endpoint} is not eligible for drain (live worker present or not owned)");
+        }
+        Ok(())
+    }
 }
 
 fn parse_mem_available(meminfo: &str) -> Result<u64> {
@@ -282,8 +366,12 @@ mod tests {
     fn unit_list() {
         let text = "rp-w-p70a-ct-ab12cd34.service loaded active running podman\n\
                     rp-v-061134-22.service loaded failed failed fc\n\
+                    rp-c-p70a-cb-99887766.service loaded active running colab\n\
                     rp-await-rp-w-1.service loaded active running await\n";
-        assert_eq!(parse_unit_list(text), vec!["rp-w-p70a-ct-ab12cd34.service", "rp-v-061134-22.service"]);
+        assert_eq!(
+            parse_unit_list(text),
+            vec!["rp-w-p70a-ct-ab12cd34.service", "rp-v-061134-22.service", "rp-c-p70a-cb-99887766.service"]
+        );
         assert!(parse_unit_list("").is_empty());
     }
 
@@ -318,6 +406,7 @@ mod tests {
             launcher: "/bin/true".into(),
             secret_dir: "/tmp/runnerpool-test-secrets".into(),
             windows_memory_telemetry: false,
+            colab: None,
         };
         let snapshot = backend.vm_memory_snapshot().await.unwrap().unwrap();
         assert!(snapshot.linux_available_bytes > 0);

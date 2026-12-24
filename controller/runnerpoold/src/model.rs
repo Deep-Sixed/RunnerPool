@@ -2,15 +2,17 @@
 
 use std::fmt;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Worker backend. Container workers are rootless Podman (`rp-w-*` units); microVM workers
-/// are Firecracker (`rp-v-*` units). Both are started by the bash launcher.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+/// are Firecracker (`rp-v-*` units); Colab workers are remote disposable JIT runners on
+/// reusable Google Colab CPU runtimes (`rp-c-*` supervisor units).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Container,
     Vm,
+    Colab,
 }
 
 impl Kind {
@@ -18,13 +20,51 @@ impl Kind {
         match self {
             Kind::Container => 'w',
             Kind::Vm => 'v',
+            Kind::Colab => 'c',
         }
     }
     pub fn as_str(self) -> &'static str {
         match self {
             Kind::Container => "container",
             Kind::Vm => "vm",
+            Kind::Colab => "colab",
         }
+    }
+    pub fn is_local(self) -> bool {
+        matches!(self, Kind::Container | Kind::Vm)
+    }
+}
+
+/// Google Colab CPU runtime machine shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ColabShape {
+    /// 2 vCPU, ~12.7 GiB RAM (`0.08 CCU/hr` baseline).
+    #[default]
+    Standard,
+    /// 8 vCPU, ~51 GiB RAM (`0.26 CCU/hr`; `shape=hm`).
+    #[serde(alias = "high_mem", alias = "high-ram", alias = "high_ram")]
+    HighMem,
+}
+
+impl ColabShape {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ColabShape::Standard => "standard",
+            ColabShape::HighMem => "highmem",
+        }
+    }
+
+    /// Default per-runtime worker packing density from Gate 1/3 qualification.
+    pub fn default_workers_per_runtime(self) -> u32 {
+        match self {
+            ColabShape::Standard => 2,
+            ColabShape::HighMem => 4,
+        }
+    }
+
+    pub fn from_machine_shape(code: u32) -> ColabShape {
+        if code == 1 { ColabShape::HighMem } else { ColabShape::Standard }
     }
 }
 
@@ -67,6 +107,7 @@ impl WorkerName {
         let kind = match s.get(..5)? {
             "rp-w-" => Kind::Container,
             "rp-v-" => Kind::Vm,
+            "rp-c-" => Kind::Colab,
             _ => return None,
         };
         let rest = &s[5..];
@@ -174,6 +215,16 @@ mod tests {
         assert_eq!(p, n);
         assert_eq!(p.owned_pool("p70a"), Some("vm"));
         assert_eq!(p.owned_pool("other"), None);
+
+        let c = WorkerName::new(Kind::Colab, "p70a", "colab", "12ab34cd");
+        assert_eq!(c.full, "rp-c-p70a-colab-12ab34cd");
+        let cp = WorkerName::parse("rp-c-p70a-colab-12ab34cd.service").unwrap();
+        assert_eq!(cp, c);
+        assert_eq!(cp.kind, Kind::Colab);
+        assert_eq!(cp.owned_pool("p70a"), Some("colab"));
+        assert!(!Kind::Colab.is_local());
+        assert!(Kind::Container.is_local());
+        assert!(Kind::Vm.is_local());
     }
 
     #[test]

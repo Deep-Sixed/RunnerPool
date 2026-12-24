@@ -63,3 +63,27 @@ memory_mib = 5120       # --memory=5g in the container launcher
 #max = 2
 #cpus = 3
 #memory_mib = 4224      # 4096 MiB guest + 128 MiB VMM overhead; applied by the launcher
+
+# Optional Google Colab CPU overflow backend (see docs/adr/0003-colab-cpu-backend-feasibility.md).
+# Local pools absorb queued jobs first; Colab launches only for overflow demand exceeding local
+# capacity, reuses active runtimes across disposable single-job JIT runners, and unassigns
+# empty runtimes automatically. Never enable for untrusted or namespace-dependent workflows.
+#[colab]
+#credentials_file = "/etc/runnerpool/colab-adc.json"  # root-owned 0400/0600 authorized_user JSON
+#min_compute_units = 50.0     # strictly > 0; fails closed below floor so paid entitlement stays active
+#max_runtimes = 4             # safety ceiling on concurrent owned Colab runtimes (never a target)
+#idle_drain_s = 180           # unassign an owned runtime after this long with 0 live workers
+#max_runtime_s = 28800        # stop placing new workers past 8 h; drain once active jobs finish
+#throttle_cooldown_s = 1800   # zero-retry circuit breaker after HTTP 503/412 from /tun/m/assign
+#state_file = "/var/lib/runnerpool/colab-runtimes.json"   # reboot-persistent owned-endpoint map (foreign sessions untouched)
+#worker_helper = "/usr/local/sbin/runnerpool-colab-worker"
+#runner_version = "2.339.1"
+
+#[[pool]]
+#name = "cb"
+#repo = "OWNER/QUALIFICATION_REPO"
+#kind = "colab"
+#label = "runnerpool-colab-exp"
+#max = 8                      # safety ceiling on concurrent Colab workers (min_idle is always 0)
+#shape = "standard"           # "standard" (2 vCPU, 12.7 GiB, 0.08 CCU/hr) or "highmem" (8 vCPU, 51 GiB, 0.26 CCU/hr)
+#workers_per_runtime = 2      # disposable UID-isolated JIT runners per runtime (default: 2 standard, 4 highmem)

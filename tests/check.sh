@@ -54,8 +54,15 @@ grep -q 'refused: egress table inet runnerpool does not cover uid 2003' controll
   ok "launcher refuses without uid-2003 egress rules" || bad "launcher no longer checks uid-2003 egress rules"
 
 # 6. Credentials stay off command lines: no JIT config passed as an argument.
-if grep -nE '(--jitconfig|Runner.Listener run --)' controller/runnerpool controller/firecracker/* | grep -v '^\s*#'; then
+if grep -nE '(--jitconfig|Runner.Listener run --)' controller/runnerpool controller/firecracker/* controller/colab/* | grep -v '^\s*#'; then
   bad "JIT config passed on a command line"; else ok "no JIT config on a command line"; fi
+
+# 6b. Colab worker helper compiles cleanly with stdlib python3 (without polluting __pycache__).
+if python3 -B -c "import py_compile; py_compile.compile('controller/colab/runnerpool-colab-worker', cfile='$tmp/colab-worker.pyc', doraise=True)"; then
+  ok "syntax controller/colab/runnerpool-colab-worker"
+else
+  bad "syntax controller/colab/runnerpool-colab-worker"
+fi
 
 # 7. Both controller and legacy Bash JIT registrations carry the configured capability labels.
 grep -q '"labels": labels' controller/runnerpoold/src/forge.rs && ok "Rust JIT registrations carry configured labels" || bad "Rust JIT label registration changed"
