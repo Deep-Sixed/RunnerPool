@@ -106,6 +106,7 @@ is authorized.
 | Controller restart during a job | P70 | **Passed** 2026-12-23 | `systemctl restart`, then SIGKILL: the worker process was unchanged, the controller adopted it both times, and run [51424864992](https://github.com/Deep-Sixed/Dreaming/actions/runs/51424864992) passed. |
 | Cancellation | P70 | **Passed** 2026-12-23 | During a job ([51425169156](https://github.com/Deep-Sixed/Dreaming/actions/runs/51425169156)): the worker exited by itself. Before pickup ([51446042758](https://github.com/Deep-Sixed/Dreaming/actions/runs/51446042758)): the idle worker was deregistered and stopped after the 300 s idle timeout. |
 | Start after a host restart | P70 | **Passed** 2026-12-24 | Windows restarted with no Dreaming job running. The controller was up about 50 s after boot, started by the boot task without a sign-in; run [51533830002](https://github.com/Deep-Sixed/Dreaming/actions/runs/51533830002) then passed. |
+| Multi-repository version, one repository | P70 | **Passed** 2026-12-24 | Commit `7c7106f`, serving Dreaming. A dry run planned one launch and started nothing. Run [51545415698](https://github.com/Deep-Sixed/Dreaming/actions/runs/51545415698) passed 145 tests across a controller restart and a SIGKILL. Cancelled during a job ([51546107798](https://github.com/Deep-Sixed/Dreaming/actions/runs/51546107798)) and before pickup ([51546304978](https://github.com/Deep-Sixed/Dreaming/actions/runs/51546304978)): no worker, container or registration file left. Not repeated: the host restart. |
 | Cleanup | P70 | **Passed** | No worker unit, container or credential file left after any of these runs. |
 | Production activation | P70, Dreaming only | **Authorized** 2026-12-23 | Active since 2026-12-24. Every other repository: not authorized. |
 
@@ -140,11 +141,9 @@ containers for trusted CI, microVMs for untrusted or higher-risk work.
   otherwise.
 - Moving OmniLink's production CI onto RunnerPool needs the owner's approval.
 - One controller can serve several repositories under a shared host budget
-  ([how](controller/runnerpoold/README.md#several-repositories)). This is covered by automated
-  tests only; it has not run on a host.
-- The Dreaming service on P70 predates that. It uses a container-only copy of
-  `controller/runnerpool` with its own file paths, kept on P70 and not in this repository. The
-  standard launcher can replace it when the new controller is deployed.
+  ([how](controller/runnerpoold/README.md#several-repositories)). P70 runs that version with the
+  standard launcher, for Dreaming only. Two or more repositories at once are covered by automated
+  tests only.
 - A host restart during an active job, and microVM workers running real jobs under this
   controller, are not yet qualified.
 - Firecracker memory admission has allowed one VM live; refusing VMs under memory pressure is
