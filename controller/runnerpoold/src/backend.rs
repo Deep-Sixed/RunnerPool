@@ -214,6 +214,7 @@ impl Backend for Systemd {
                 "unix_user": lease.unix_user,
                 "runner_version": lease.runner_version,
                 "worker_name": name.full,
+                "max_workers": pool.colab_workers_per_runtime(),
             });
             let write_res = async {
                 Self::write_secret(&jit_path, jit.expose().as_bytes()).await?;

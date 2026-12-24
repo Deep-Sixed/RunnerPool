@@ -24,12 +24,12 @@ TimeoutStopSec=300
 User=root
 UMask=0077
 # /run is empty after a boot, so systemd creates both. Kept when the service stops: the launcher
-# and workers use runnerpool too. /var/lib/runnerpool persists owned Colab runtime state and
-# provider cooldowns across reboots.
+# and workers use runnerpool too. /var/lib/runnerpool/colab persists owned Colab runtime state
+# and provider cooldowns across reboots without restricting /var/lib/runnerpool/vm for rp-vm.
 RuntimeDirectory=runnerpoold runnerpool
 RuntimeDirectoryMode=0700
 RuntimeDirectoryPreserve=yes
-StateDirectory=runnerpool
+StateDirectory=runnerpool/colab
 StateDirectoryMode=0700
 NoNewPrivileges=yes
 ProtectSystem=strict

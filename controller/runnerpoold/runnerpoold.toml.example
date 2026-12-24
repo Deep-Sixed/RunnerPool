@@ -75,7 +75,7 @@ memory_mib = 5120       # --memory=5g in the container launcher
 #idle_drain_s = 180           # unassign an owned runtime after this long with 0 live workers
 #max_runtime_s = 28800        # stop placing new workers past 8 h; drain once active jobs finish
 #throttle_cooldown_s = 1800   # zero-retry circuit breaker after HTTP 503/412 from /tun/m/assign
-#state_file = "/var/lib/runnerpool/colab-runtimes.json"   # reboot-persistent owned-endpoint map (foreign sessions untouched)
+#state_file = "/var/lib/runnerpool/colab/colab-runtimes.json"   # reboot-persistent owned-endpoint map (foreign sessions untouched)
 #worker_helper = "/usr/local/sbin/runnerpool-colab-worker"
 #runner_version = "2.339.1"
 
