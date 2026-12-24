@@ -217,7 +217,7 @@ fn default_colab_throttle_cooldown_s() -> u64 {
     1800
 }
 fn default_colab_state_file() -> PathBuf {
-    "/var/lib/runnerpool/colab-runtimes.json".into()
+    "/var/lib/runnerpool/colab/colab-runtimes.json".into()
 }
 fn default_colab_domain() -> String {
     "https://colab.research.google.com".into()

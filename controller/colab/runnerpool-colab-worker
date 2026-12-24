@@ -261,7 +261,7 @@ class SimpleWebSocket:
             pass
 
 
-def build_remote_worker_script(unix_user: str, runner_version: str, jit_b64: str) -> str:
+def build_remote_worker_script(unix_user: str, runner_version: str, jit_b64: str, max_workers: int) -> str:
     """Python code executed on the worker's dedicated Jupyter kernel inside the Colab VM."""
     return f"""
 import base64, fcntl, os, pwd, shutil, signal, subprocess, sys, time
@@ -269,6 +269,7 @@ import base64, fcntl, os, pwd, shutil, signal, subprocess, sys, time
 UNIX_USER = {unix_user!r}
 RUNNER_VER = {runner_version!r}
 JIT_B64 = {jit_b64!r}
+MAX_WORKERS = {int(max_workers)!r}
 
 def rlog(m):
     print(f"[rp-colab {{UNIX_USER}}] {{m}}", file=sys.stderr, flush=True)
@@ -287,7 +288,9 @@ def ensure_template():
             url = f"https://github.com/actions/runner/releases/download/v{{RUNNER_VER}}/actions-runner-linux-x64-{{RUNNER_VER}}.tar.gz"
             try:
                 subprocess.run(["curl", "-fsSL", "--retry", "3", "-o", tgz, url], check=True)
-                subprocess.run(["tar", "-xzf", tgz, "-C", tmp_dir], check=True)
+                subprocess.run(["tar", "--no-same-owner", "-xzf", tgz, "-C", tmp_dir], check=True)
+                subprocess.run(["chown", "-R", "root:root", tmp_dir], check=True)
+                subprocess.run(["chmod", "-R", "a+rX,go-w", tmp_dir], check=True)
                 if os.path.isdir(tmpl):
                     shutil.rmtree(tmpl, ignore_errors=True)
                 os.rename(tmp_dir, tmpl)
@@ -296,6 +299,8 @@ def ensure_template():
                     os.remove(tgz)
                 if os.path.isdir(tmp_dir):
                     shutil.rmtree(tmp_dir, ignore_errors=True)
+        else:
+            subprocess.run(["chown", "-R", "root:root", tmpl], check=False)
 
 def cleanup_user():
     for sig in ("-TERM", "-KILL"):
@@ -304,6 +309,8 @@ def cleanup_user():
     home = f"/home/{{UNIX_USER}}"
     if os.path.exists(home):
         shutil.rmtree(home, ignore_errors=True)
+    if MAX_WORKERS == 1 and os.path.exists("/opt/hostedtoolcache"):
+        shutil.rmtree("/opt/hostedtoolcache", ignore_errors=True)
     subprocess.run(["userdel", "-f", UNIX_USER], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 proc = None
@@ -322,6 +329,19 @@ try:
     os.makedirs(tdir, exist_ok=True)
     os.chmod(rdir, 0o700)
     os.chmod(tdir, 0o700)
+    pw = pwd.getpwnam(UNIX_USER)
+    # Single-worker runtimes get an exclusive per-job /opt/hostedtoolcache (matching the
+    # hardcoded DT_RUNPATH baked into actions/python-versions binaries) and wipe it on exit.
+    if MAX_WORKERS == 1:
+        toolcache = "/opt/hostedtoolcache"
+        shutil.rmtree(toolcache, ignore_errors=True)
+        os.makedirs(toolcache, exist_ok=True)
+        os.chmod(toolcache, 0o700)
+        os.chown(toolcache, pw.pw_uid, pw.pw_gid)
+    else:
+        toolcache = f"{{home}}/toolcache"
+        os.makedirs(toolcache, exist_ok=True)
+        os.chmod(toolcache, 0o700)
     jit_path = f"{{home}}/.jit"
     fd = os.open(jit_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "wb") as f:
@@ -331,17 +351,21 @@ try:
         f.write(
             "#!/bin/bash\\n"
             "set -euo pipefail\\n"
-            f"export HOME={{home}}\\n"
-            f"export TMPDIR={{tdir}}\\n"
-            "export RUNNER_ALLOW_RUNASROOT=0\\n"
-            f"cd {{rdir}}\\n"
-            f"ACTIONS_RUNNER_INPUT_JITCONFIG=$(cat {{jit_path}})\\n"
-            "export ACTIONS_RUNNER_INPUT_JITCONFIG\\n"
-            f"shred -u {{jit_path}} 2>/dev/null || rm -f {{jit_path}}\\n"
-            "exec ./bin/Runner.Listener run\\n"
+            "exec env -i \\\\\\n"
+            f"  HOME={{home}} \\\\\\n"
+            f"  TMPDIR={{tdir}} \\\\\\n"
+            f"  USER={{UNIX_USER}} \\\\\\n"
+            f"  LOGNAME={{UNIX_USER}} \\\\\\n"
+            "  PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \\\\\\n"
+            "  LANG=C.UTF-8 \\\\\\n"
+            "  PIP_CONFIG_FILE=/dev/null \\\\\\n"
+            f"  RUNNER_TOOL_CACHE={{toolcache}} \\\\\\n"
+            f"  AGENT_TOOLSDIRECTORY={{toolcache}} \\\\\\n"
+            "  RUNNER_ALLOW_RUNASROOT=0 \\\\\\n"
+            "  /bin/bash -c 'cd \\"$1\\" && ACTIONS_RUNNER_INPUT_JITCONFIG=$(cat \\"$2\\") && export ACTIONS_RUNNER_INPUT_JITCONFIG && (shred -u \\"$2\\" 2>/dev/null || rm -f \\"$2\\") && exec ./bin/Runner.Listener run' _ "
+            f"{{rdir}} {{jit_path}}\\n"
         )
     os.chmod(launch_sh, 0o700)
-    pw = pwd.getpwnam(UNIX_USER)
     for root, dirs, files in os.walk(home):
         os.chown(root, pw.pw_uid, pw.pw_gid)
         for d in dirs:
@@ -395,6 +419,7 @@ def main() -> int:
     runner_version = str(meta["runner_version"])
     endpoint = str(meta.get("endpoint", "?"))
     worker_name = str(meta.get("worker_name", "?"))
+    max_workers = int(meta.get("max_workers", 1))
 
     if not USER_RE.match(unix_user):
         log(f"refusing invalid unix_user {unix_user!r}")
@@ -460,6 +485,7 @@ def main() -> int:
             unix_user=unix_user,
             runner_version=runner_version,
             jit_b64=base64.b64encode(jit.encode("utf-8")).decode("ascii"),
+            max_workers=max_workers,
         )
         del jit  # clear plaintext reference once encoded into the execute payload
         req_msg = {

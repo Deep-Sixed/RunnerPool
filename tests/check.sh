@@ -57,11 +57,21 @@ grep -q 'refused: egress table inet runnerpool does not cover uid 2003' controll
 if grep -nE '(--jitconfig|Runner.Listener run --)' controller/runnerpool controller/firecracker/* controller/colab/* | grep -v '^\s*#'; then
   bad "JIT config passed on a command line"; else ok "no JIT config on a command line"; fi
 
-# 6b. Colab worker helper compiles cleanly with stdlib python3 (without polluting __pycache__).
-if python3 -B -c "import py_compile; py_compile.compile('controller/colab/runnerpool-colab-worker', cfile='$tmp/colab-worker.pyc', doraise=True)"; then
-  ok "syntax controller/colab/runnerpool-colab-worker"
+# 6b. Colab worker helper and its generated remote Python script compile cleanly with stdlib python3.
+if python3 -B -c "
+import importlib.machinery, importlib.util, py_compile
+py_compile.compile('controller/colab/runnerpool-colab-worker', cfile='$tmp/colab-worker.pyc', doraise=True)
+loader = importlib.machinery.SourceFileLoader('colab_worker', 'controller/colab/runnerpool-colab-worker')
+spec = importlib.util.spec_from_loader('colab_worker', loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+for mw in (1, 2):
+    code = mod.build_remote_worker_script('rp-w1', '2.339.1', 'ZmFrZQ==', mw)
+    compile(code, f'<remote-{mw}>', 'exec')
+"; then
+  ok "syntax controller/colab/runnerpool-colab-worker (host + remote)"
 else
-  bad "syntax controller/colab/runnerpool-colab-worker"
+  bad "syntax controller/colab/runnerpool-colab-worker (host + remote)"
 fi
 
 # 7. Both controller and legacy Bash JIT registrations carry the configured capability labels.
