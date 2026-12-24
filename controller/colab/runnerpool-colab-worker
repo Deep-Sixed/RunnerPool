@@ -392,6 +392,8 @@ except KeyboardInterrupt:
                 pass
     rc = 143
 finally:
+    # Shield teardown from a second interrupt so user/toolcache removal always completes.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     if proc is not None and proc.poll() is None:
         try:
             os.killpg(proc.pid, signal.SIGKILL)

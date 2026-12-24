@@ -403,3 +403,48 @@ async fn runner_pickup_lag_between_runners_and_jobs_does_not_launch_extra_worker
     assert_eq!(count_launches(&p, Kind::Colab), 1, "only the truly unserved second job gets a worker");
     assert_eq!(colab_workers(&w).len(), 2);
 }
+
+#[tokio::test]
+async fn post_job_teardown_gets_grace_window_before_reaping() {
+    let w = World::new().await;
+    let mut c = w.controller(COLAB_STANDALONE);
+    w.gh.queue(&["runnerpool-colab-exp"]);
+    c.tick().await;
+    let worker = colab_workers(&w).pop().unwrap();
+
+    // Worker comes online, picks up the job, and runs past register_s (300 s).
+    w.gh.come_online(&worker);
+    w.gh.assign(&worker, "runnerpool-colab-exp");
+    w.clock.advance(15);
+    c.tick().await;
+    w.clock.advance(600);
+    c.tick().await;
+
+    // Job finishes on GitHub (JIT runner registration removed), while the remote worker unit
+    // is still running its final 10-20 s cleanup_user() teardown.
+    {
+        let mut h = w.gh.hub();
+        h.jobs.clear();
+        h.runners.clear();
+    }
+    w.clock.advance(15);
+    let p = c.tick().await;
+    assert!(
+        !p.plan.actions.iter().any(|a| matches!(a, Action::Stop { .. })),
+        "finishing worker must get exit grace window instead of immediate Stop: {:?}",
+        p.plan.actions
+    );
+    assert_eq!(p.plan.pools[1].stopping, 1, "counted as stopping, not starting supply");
+
+    // If teardown genuinely hangs past the 60 s grace window, controller reaps it.
+    w.clock.advance(65);
+    let p = c.tick().await;
+    assert!(
+        p.plan
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::Stop { name, reason: Reason::WentOffline, .. } if name.full == worker)),
+        "hung post-job worker should be stopped after exit grace: {:?}",
+        p.plan.actions
+    );
+}

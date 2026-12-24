@@ -50,6 +50,10 @@ pub struct RepoState {
     pub jobs: Option<Vec<ForgeJob>>,
 }
 
+/// Grace window after an ephemeral JIT worker's registration disappears following a completed
+/// job, allowing `Runner.Listener` and remote `cleanup_user()` to exit cleanly before reaping.
+const POST_JOB_EXIT_GRACE_S: u64 = 60;
+
 /// What the controller remembers between passes. Losing it (a restart) only delays
 /// scale-in and timeouts, and forgets whose turn it is; it never causes a wrong stop.
 #[derive(Debug, Default)]
@@ -58,6 +62,11 @@ pub struct Memory {
     pub last_demand: HashMap<String, u64>,
     /// When a unit with no start time from systemd was first seen.
     pub first_seen: HashMap<String, u64>,
+    /// Units that have been observed online/busy at least once (used to distinguish post-job
+    /// JIT teardown from a worker that never registered).
+    pub seen_online: HashSet<String>,
+    /// When a previously online unit's registration first disappeared (start of exit grace).
+    pub exiting_since: HashMap<String, u64>,
     /// Consecutive failed launches per pool, and the time before which the pool waits.
     pub failures: HashMap<String, (u32, u64)>,
     /// When a launch was last planned for each pool, to share a full budget in turn.
@@ -188,6 +197,8 @@ pub fn plan(cfg: &Config, obs: &Observation, mem: &mut Memory) -> Plan {
     // Memory upkeep: start times for units systemd gave none for.
     let present: HashSet<&str> = units.iter().map(|u| u.name.full.as_str()).collect();
     mem.first_seen.retain(|n, _| present.contains(n.as_str()));
+    mem.seen_online.retain(|n| present.contains(n.as_str()));
+    mem.exiting_since.retain(|n, _| present.contains(n.as_str()));
     for u in units {
         if u.since.is_none() {
             mem.first_seen.entry(u.name.full.clone()).or_insert(now);
@@ -263,30 +274,54 @@ pub fn plan(cfg: &Config, obs: &Observation, mem: &mut Memory) -> Plan {
             (_, None) if pool.is_some_and(|pl| runners_of(&pl.repo).is_none()) => Phase::Unknown,
             _ => Phase::Starting,
         };
-        let reason = match phase {
-            Phase::Starting if age >= t.register_s => match (runner, pool) {
-                // Offline but registered: the stop deletes the registration first, and GitHub
-                // refuses that for a busy runner.
-                (Some((repo, _)), _) => Some((Reason::WentOffline, repo)),
-                // No registration to protect it: stop only if GitHub's job list is complete and
-                // names no running job on this worker.
-                (None, _) if running_jobs.contains(u.name.full.as_str()) => {
-                    p.notes.push(format!("{} has no registration but is running a job; kept", u.name.full));
-                    phase = Phase::Busy;
-                    None
+        if matches!(phase, Phase::Busy | Phase::Idle) {
+            mem.seen_online.insert(u.name.full.clone());
+            mem.exiting_since.remove(&u.name.full);
+        }
+        let reason = if phase == Phase::Starting
+            && runner.is_none()
+            && !running_jobs.contains(u.name.full.as_str())
+            && mem.seen_online.contains(&u.name.full)
+        {
+            match pool {
+                Some(pl) if jobs_of(&pl.repo).is_some() => {
+                    let exited_at = *mem.exiting_since.entry(u.name.full.clone()).or_insert(now);
+                    if now.saturating_sub(exited_at) < POST_JOB_EXIT_GRACE_S {
+                        phase = Phase::Stopping;
+                        None
+                    } else {
+                        Some((Reason::WentOffline, pl.repo.as_str()))
+                    }
                 }
-                // Its repository may no longer be in the config, so its state is unknown.
-                (None, None) => {
-                    p.notes.push(format!("{} has no registration and its pool is not configured; kept", u.name.full));
-                    None
-                }
-                (None, Some(pl)) if jobs_of(&pl.repo).is_some() => Some((Reason::NeverOnline, pl.repo.as_str())),
-                (None, Some(_)) => {
-                    p.notes.push(format!("{} has no registration and the job list is unknown; kept", u.name.full));
-                    None
-                }
-            },
-            _ => None,
+                _ => None,
+            }
+        } else {
+            match phase {
+                Phase::Starting if age >= t.register_s => match (runner, pool) {
+                    // Offline but registered: the stop deletes the registration first, and GitHub
+                    // refuses that for a busy runner.
+                    (Some((repo, _)), _) => Some((Reason::WentOffline, repo)),
+                    // No registration to protect it: stop only if GitHub's job list is complete and
+                    // names no running job on this worker.
+                    (None, _) if running_jobs.contains(u.name.full.as_str()) => {
+                        p.notes.push(format!("{} has no registration but is running a job; kept", u.name.full));
+                        phase = Phase::Busy;
+                        None
+                    }
+                    // Its repository may no longer be in the config, so its state is unknown.
+                    (None, None) => {
+                        p.notes
+                            .push(format!("{} has no registration and its pool is not configured; kept", u.name.full));
+                        None
+                    }
+                    (None, Some(pl)) if jobs_of(&pl.repo).is_some() => Some((Reason::NeverOnline, pl.repo.as_str())),
+                    (None, Some(_)) => {
+                        p.notes.push(format!("{} has no registration and the job list is unknown; kept", u.name.full));
+                        None
+                    }
+                },
+                _ => None,
+            }
         };
         if let Some((reason, repo)) = reason {
             phase = Phase::Doomed;
