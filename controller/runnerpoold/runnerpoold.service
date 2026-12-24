@@ -23,11 +23,14 @@ TimeoutStopSec=300
 # restrictions are kept; writable paths are limited to the runtime, lock, Podman and log dirs.
 User=root
 UMask=0077
-RuntimeDirectory=runnerpoold
+# /run is empty after a boot, so systemd creates both. Kept when the service stops: the launcher
+# and workers use runnerpool too.
+RuntimeDirectory=runnerpoold runnerpool
 RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 NoNewPrivileges=yes
 ProtectSystem=strict
-ReadWritePaths=/run/runnerpool /run/runnerpoold /run/lock /run/user/2002 /home/rp-worker/.local/share/containers /var/log/runnerpool
+ReadWritePaths=/run/lock /run/user/2002 /home/rp-worker/.local/share/containers /var/log/runnerpool
 PrivateTmp=yes
 Environment=RUST_LOG=info
 

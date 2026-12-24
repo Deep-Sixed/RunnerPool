@@ -18,7 +18,15 @@ pub trait Backend {
     async fn list(&self) -> Result<Vec<Unit>>;
     /// Starts one worker for a registration. On error the caller deletes the registration;
     /// if a unit was started anyway, reconciliation stops it once it fails to come online.
-    async fn launch(&self, kind: Kind, name: &WorkerName, jit: &Secret, cpus: u32, memory_mib: u64) -> Result<()>;
+    async fn launch(
+        &self,
+        kind: Kind,
+        name: &WorkerName,
+        jit: &Secret,
+        repo: &str,
+        cpus: u32,
+        memory_mib: u64,
+    ) -> Result<()>;
     /// Stops a worker and waits for its teardown.
     async fn stop(&self, name: &WorkerName) -> Result<()>;
     /// Forgets a failed unit's record.
@@ -62,8 +70,15 @@ async fn run(cmd: &mut Command, what: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn launch_args(kind: Kind, name: &WorkerName, cpus: u32, memory_mib: u64) -> Vec<String> {
-    vec!["launch".into(), kind.as_str().into(), name.full.clone(), cpus.to_string(), memory_mib.to_string()]
+fn launch_args(kind: Kind, name: &WorkerName, repo: &str, cpus: u32, memory_mib: u64) -> Vec<String> {
+    vec![
+        "launch".into(),
+        kind.as_str().into(),
+        name.full.clone(),
+        cpus.to_string(),
+        memory_mib.to_string(),
+        repo.into(),
+    ]
 }
 
 /// Parses `systemctl list-units --plain --no-legend --full` output: the first column of each
@@ -157,14 +172,22 @@ impl Backend for Systemd {
         parse_show(&shown)
     }
 
-    async fn launch(&self, kind: Kind, name: &WorkerName, jit: &Secret, cpus: u32, memory_mib: u64) -> Result<()> {
+    async fn launch(
+        &self,
+        kind: Kind,
+        name: &WorkerName,
+        jit: &Secret,
+        repo: &str,
+        cpus: u32,
+        memory_mib: u64,
+    ) -> Result<()> {
         tokio::fs::create_dir_all(&self.secret_dir).await?;
         tokio::fs::set_permissions(&self.secret_dir, std::fs::Permissions::from_mode(0o700)).await?;
         let path = self.jit_path(name);
         Self::write_secret(&path, jit).await?;
         // The launcher consumes (shreds) the file; its name, not its content, is on the
         // command line.
-        let args = launch_args(kind, name, cpus, memory_mib);
+        let args = launch_args(kind, name, repo, cpus, memory_mib);
         let res = run(Command::new(&self.launcher).args(&args), "runnerpool launch").await;
         if res.is_err() {
             let _ = tokio::fs::remove_file(&path).await;
@@ -304,6 +327,9 @@ mod tests {
     #[test]
     fn pool_resource_commitments_are_passed_to_worker_launcher() {
         let name = WorkerName::new(Kind::Vm, "p70a", "vm", "ab12cd34");
-        assert_eq!(launch_args(Kind::Vm, &name, 3, 4224), vec!["launch", "vm", "rp-v-p70a-vm-ab12cd34", "3", "4224"]);
+        assert_eq!(
+            launch_args(Kind::Vm, &name, "o/r", 3, 4224),
+            vec!["launch", "vm", "rp-v-p70a-vm-ab12cd34", "3", "4224", "o/r"]
+        );
     }
 }

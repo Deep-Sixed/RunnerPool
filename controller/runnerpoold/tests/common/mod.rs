@@ -255,6 +255,8 @@ pub struct HostState {
     pub fail_launch: bool,
     /// Secrets handed to launches, by worker name.
     pub secrets: HashMap<String, String>,
+    /// The repository each launch was told, by worker name.
+    pub launch_repos: HashMap<String, String>,
     pub stops: Vec<String>,
     pub vm_memory: Option<VmMemorySnapshot>,
 }
@@ -298,13 +300,22 @@ impl Backend for SimHost {
         }
         Ok(s.units.clone())
     }
-    async fn launch(&self, kind: Kind, name: &WorkerName, jit: &Secret, _cpus: u32, _memory_mib: u64) -> Result<()> {
+    async fn launch(
+        &self,
+        kind: Kind,
+        name: &WorkerName,
+        jit: &Secret,
+        repo: &str,
+        _cpus: u32,
+        _memory_mib: u64,
+    ) -> Result<()> {
         let now = self.clock.now();
         let mut s = self.st();
         assert_eq!(kind, name.kind);
         if s.fail_launch {
             bail!("launcher: simulated failure");
         }
+        s.launch_repos.insert(name.full.clone(), repo.to_string());
         s.secrets.insert(name.full.clone(), jit.expose().to_string());
         s.units.push(Unit { name: name.clone(), state: UnitState::Running, since: Some(now) });
         Ok(())
@@ -356,6 +367,10 @@ memory_mib = 5120
     Config::parse(&text).unwrap()
 }
 
+fn client(url: &str, repo: &str) -> GitHub {
+    GitHub::new(url, repo, Secret::new("test-token".into())).unwrap()
+}
+
 pub type TestController = Controller<GitHub, SimHost, ManualClock>;
 
 pub struct World {
@@ -375,8 +390,22 @@ impl World {
     /// A fresh controller process: same host and GitHub, empty memory.
     pub fn controller(&self, extra_pools: &str) -> TestController {
         let cfg = config(&self.url, extra_pools);
-        let forge = GitHub::new(&cfg.api_url, &cfg.repo, Secret::new("test-token".into())).unwrap();
-        Controller::new(cfg, forge, self.host.clone(), self.clock.clone())
+        let forges = HashMap::from([("o/r".to_string(), client(&self.url, "o/r"))]);
+        Controller::new(cfg, forges, self.host.clone(), self.clock.clone())
+    }
+
+    /// A controller with one container pool per `(pool, repo, github, max)`, each worker taking
+    /// 3 CPUs of a `cpus` budget. Every pool uses the same label: labels are per repository.
+    pub fn multi(&self, cpus: u32, pools: &[(&str, &str, &str, u32)]) -> TestController {
+        let mut text = format!("instance = \"p70a\"\n[budget]\ncpus = {cpus}\nmemory_mib = 65536\n");
+        let mut forges = HashMap::new();
+        for (name, repo, url, max) in pools {
+            text += &format!(
+                "[[pool]]\nname = \"{name}\"\nrepo = \"{repo}\"\nkind = \"container\"\nlabel = \"{LABEL}\"\nmax = {max}\ncpus = 3\nmemory_mib = 5120\n"
+            );
+            forges.insert(repo.to_string(), client(url, repo));
+        }
+        Controller::new(Config::parse(&text).unwrap(), forges, self.host.clone(), self.clock.clone())
     }
 
     /// Names of our workers on the host.

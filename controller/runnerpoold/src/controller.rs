@@ -1,5 +1,6 @@
 //! One reconciliation pass: observe, plan, act. And the service loop around it.
 
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use tracing::{info, warn};
@@ -7,7 +8,7 @@ use tracing::{info, warn};
 use crate::backend::Backend;
 use crate::config::Config;
 use crate::forge::{Deleted, Forge, ForgeError};
-use crate::reconcile::{Action, Memory, Observation, Plan, plan};
+use crate::reconcile::{Action, Memory, Observation, Plan, RepoState, plan};
 
 /// The current time in Unix seconds. A trait so tests can drive time.
 pub trait Clock {
@@ -38,7 +39,8 @@ pub struct Pass {
 
 pub struct Controller<F, B, C> {
     pub cfg: Config,
-    pub forge: F,
+    /// One client per repository in the config.
+    pub forges: HashMap<String, F>,
     pub backend: B,
     pub clock: C,
     pub memory: Memory,
@@ -47,8 +49,9 @@ pub struct Controller<F, B, C> {
 }
 
 impl<F: Forge, B: Backend, C: Clock> Controller<F, B, C> {
-    pub fn new(cfg: Config, forge: F, backend: B, clock: C) -> Self {
-        Controller { cfg, forge, backend, clock, memory: Memory::default(), dry_run: false }
+    /// `forges` must hold a client for every repository in [`Config::repos`].
+    pub fn new(cfg: Config, forges: HashMap<String, F>, backend: B, clock: C) -> Self {
+        Controller { cfg, forges, backend, clock, memory: Memory::default(), dry_run: false }
     }
 
     pub async fn observe(&self) -> Observation {
@@ -61,20 +64,27 @@ impl<F: Forge, B: Backend, C: Clock> Controller<F, B, C> {
                 None
             }
         };
-        let runners = match self.forge.runners().await {
-            Ok(r) => Some(r),
-            Err(e) => {
-                warn!(error = %e, "listing runners failed");
-                None
-            }
-        };
-        let jobs = match self.forge.jobs().await {
-            Ok(q) => Some(q),
-            Err(e) => {
-                warn!(error = %e, "listing queued jobs failed");
-                None
-            }
-        };
+        // Each repository is known or unknown by itself: a failure in one holds back only the
+        // pools that serve it.
+        let mut repos = BTreeMap::new();
+        for repo in self.cfg.repos() {
+            let forge = self.forge(repo);
+            let runners = match forge.runners().await {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    warn!(repo, error = %e, "listing runners failed");
+                    None
+                }
+            };
+            let jobs = match forge.jobs().await {
+                Ok(q) => Some(q),
+                Err(e) => {
+                    warn!(repo, error = %e, "listing queued jobs failed");
+                    None
+                }
+            };
+            repos.insert(repo.to_string(), RepoState { runners, jobs });
+        }
         let vm_memory = match self.backend.vm_memory_snapshot().await {
             Ok(m) => m,
             Err(e) => {
@@ -82,7 +92,11 @@ impl<F: Forge, B: Backend, C: Clock> Controller<F, B, C> {
                 None
             }
         };
-        Observation { now: self.clock.now(), units, runners, jobs, vm_memory }
+        Observation { now: self.clock.now(), units, repos, vm_memory }
+    }
+
+    fn forge(&self, repo: &str) -> &F {
+        self.forges.get(repo).expect("a client for every configured repository")
     }
 
     pub async fn tick(&mut self) -> Pass {
@@ -90,7 +104,7 @@ impl<F: Forge, B: Backend, C: Clock> Controller<F, B, C> {
         let plan = plan(&self.cfg, &obs, &mut self.memory);
         for st in &plan.pools {
             info!(
-                pool = %st.pool, queued = ?st.queued, starting = st.starting, idle = st.idle, busy = st.busy,
+                pool = %st.pool, repo = %st.repo, queued = ?st.queued, starting = st.starting, idle = st.idle, busy = st.busy,
                 stopping = st.stopping, others = st.others_of_kind, launch = st.launch, retire = st.retire, "pool"
             );
         }
@@ -118,18 +132,18 @@ impl<F: Forge, B: Backend, C: Clock> Controller<F, B, C> {
                 Ok(()) => Outcome::Done,
                 Err(e) => Outcome::Failed(e.to_string()),
             },
-            Action::Deregister { runner_id, .. } => match self.forge.delete_runner(*runner_id).await {
+            Action::Deregister { repo, runner_id, .. } => match self.forge(repo).delete_runner(*runner_id).await {
                 Ok(_) => Outcome::Done,
                 Err(ForgeError::Busy) => Outcome::Skipped("runner turned busy".into()),
                 Err(e) => Outcome::Failed(e.to_string()),
             },
-            Action::Stop { name, runner_id, reason } => {
+            Action::Stop { name, repo, runner_id, reason } => {
                 // Max-job termination is an explicit force policy. Registration/offline
                 // cleanup must first prove GitHub will let us remove the runner.
                 let force_busy = matches!(reason, crate::reconcile::Reason::MaxJobTime);
                 if !force_busy {
                     if let Some(id) = runner_id {
-                        match self.forge.delete_runner(*id).await {
+                        match self.forge(repo).delete_runner(*id).await {
                             Ok(_) => {}
                             Err(ForgeError::Busy) => return Outcome::Skipped("runner became busy; kept".into()),
                             Err(e) => return Outcome::Failed(format!("pre-stop deregistration: {e}")),
@@ -141,7 +155,7 @@ impl<F: Forge, B: Backend, C: Clock> Controller<F, B, C> {
                 }
                 if force_busy {
                     if let Some(id) = runner_id {
-                        match self.forge.delete_runner(*id).await {
+                        match self.forge(repo).delete_runner(*id).await {
                             Ok(_) | Err(ForgeError::Busy) => return Outcome::Done,
                             Err(e) => return Outcome::Failed(format!("stopped; deregister later: {e}")),
                         }
@@ -149,7 +163,7 @@ impl<F: Forge, B: Backend, C: Clock> Controller<F, B, C> {
                 }
                 Outcome::Done
             }
-            Action::Retire { name, runner_id } => match self.forge.delete_runner(*runner_id).await {
+            Action::Retire { name, repo, runner_id } => match self.forge(repo).delete_runner(*runner_id).await {
                 Ok(Deleted::Yes) | Ok(Deleted::NotFound) => match self.backend.stop(name).await {
                     Ok(()) => Outcome::Done,
                     Err(e) => Outcome::Failed(format!("deregistered; stop failed (retried as a timeout): {e}")),
@@ -159,17 +173,20 @@ impl<F: Forge, B: Backend, C: Clock> Controller<F, B, C> {
             },
             Action::Launch { pool, kind, name } => {
                 let now = self.clock.now();
-                let registration_labels =
-                    self.cfg.registration_labels(self.cfg.pool(pool).expect("planned pool exists"));
-                let jit = match self.forge.register(&name.full, &registration_labels).await {
+                let resources = self.cfg.pool(pool).expect("planned pool exists").clone();
+                let registration_labels = self.cfg.registration_labels(&resources);
+                let jit = match self.forge(&resources.repo).register(&name.full, &registration_labels).await {
                     Ok(j) => j,
                     Err(e) => {
                         self.memory.launch_failed(pool, now);
                         return Outcome::Failed(format!("register: {e}"));
                     }
                 };
-                let resources = self.cfg.pool(pool).expect("planned pool exists");
-                match self.backend.launch(*kind, name, &jit.encoded, resources.cpus, resources.memory_mib).await {
+                let launched = self
+                    .backend
+                    .launch(*kind, name, &jit.encoded, &resources.repo, resources.cpus, resources.memory_mib)
+                    .await;
+                match launched {
                     Ok(()) => {
                         self.memory.launch_succeeded(pool);
                         Outcome::Done
@@ -177,7 +194,7 @@ impl<F: Forge, B: Backend, C: Clock> Controller<F, B, C> {
                     Err(e) => {
                         self.memory.launch_failed(pool, now);
                         // Not left registered; if this fails too, the orphan rule deletes it.
-                        let _ = self.forge.delete_runner(jit.runner_id).await;
+                        let _ = self.forge(&resources.repo).delete_runner(jit.runner_id).await;
                         Outcome::Failed(format!("launch: {e}"))
                     }
                 }

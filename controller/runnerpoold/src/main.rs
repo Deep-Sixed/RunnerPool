@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -38,13 +39,16 @@ enum Cmd {
 
 fn controller(cfg: Config) -> Result<Controller<GitHub, Systemd, SystemClock>> {
     let token = read_root_secret(&cfg.token_file)?;
-    let forge = GitHub::new(&cfg.api_url, &cfg.repo, Secret::new(token))?;
+    let mut forges = HashMap::new();
+    for repo in cfg.repos() {
+        forges.insert(repo.to_string(), GitHub::new(&cfg.api_url, repo, Secret::new(token.clone()))?);
+    }
     let backend = Systemd {
         launcher: cfg.launcher.clone(),
         secret_dir: cfg.secret_dir.clone(),
         windows_memory_telemetry: cfg.windows_memory_telemetry,
     };
-    Ok(Controller::new(cfg, forge, backend, SystemClock))
+    Ok(Controller::new(cfg, forges, backend, SystemClock))
 }
 
 #[tokio::main]
@@ -59,7 +63,13 @@ async fn main() -> Result<()> {
     match cli.cmd {
         Cmd::CheckConfig => {
             let _ = read_root_secret(&cfg.token_file)?;
-            println!("{} ok: instance {}, {} pool(s)", cli.config.display(), cfg.instance, cfg.pools.len());
+            println!(
+                "{} ok: instance {}, {} pool(s), repositories: {}",
+                cli.config.display(),
+                cfg.instance,
+                cfg.pools.len(),
+                cfg.repos().join(", ")
+            );
         }
         Cmd::Once { apply } => {
             let _locks = if apply {
@@ -75,8 +85,9 @@ async fn main() -> Result<()> {
             let pass = c.tick().await;
             for st in &pass.plan.pools {
                 println!(
-                    "pool {}: queued={} starting={} idle={} busy={} stopping={} others={} -> launch {} retire {}",
+                    "pool {} ({}): queued={} starting={} idle={} busy={} stopping={} others={} -> launch {} retire {}",
                     st.pool,
+                    st.repo,
                     st.queued.map_or("unknown".into(), |q| q.to_string()),
                     st.starting,
                     st.idle,

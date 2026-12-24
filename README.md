@@ -80,7 +80,7 @@ worker launches.
 | 3 | GitHub job events, ephemeral registration, just-in-time runner config | **Done**: single-use JIT runners, one label each, deleted after the job |
 | 4 | Bounded pool implementation and benchmarks | **Done** for containers (1–4 workers, [w1–w4](docs/benchmarks/)) and microVMs (single jobs, [micro-benchmarks](docs/benchmarks/)) |
 | 5 | Failure recovery, cancellation, credential lifetime, isolation, resource exhaustion | **Partly done**: cleanup, egress and credential handling verified; cancellation and controller restart verified with real jobs; a host restart during a job and exhaustion not tested |
-| 6 | Integration with existing projects | **Started**: Dreaming's CI runs on RunnerPool ([status](#qualification-status)); one repository per host until multi-repository support exists |
+| 6 | Integration with existing projects | **Started**: Dreaming's CI runs on RunnerPool ([status](#qualification-status)); the only repository in production |
 | 7 | Rust controller service | **Merged**; in production on P70 for one repository, Dreaming, since 2026-12-24 ([status](#qualification-status)) |
 
 ## Security boundaries
@@ -106,6 +106,7 @@ is authorized.
 | Controller restart during a job | P70 | **Passed** 2026-12-23 | `systemctl restart`, then SIGKILL: the worker process was unchanged, the controller adopted it both times, and run [51424864992](https://github.com/Deep-Sixed/Dreaming/actions/runs/51424864992) passed. |
 | Cancellation | P70 | **Passed** 2026-12-23 | During a job ([51425169156](https://github.com/Deep-Sixed/Dreaming/actions/runs/51425169156)): the worker exited by itself. Before pickup ([51446042758](https://github.com/Deep-Sixed/Dreaming/actions/runs/51446042758)): the idle worker was deregistered and stopped after the 300 s idle timeout. |
 | Start after a host restart | P70 | **Passed** 2026-12-24 | Windows restarted with no Dreaming job running. The controller was up about 50 s after boot, started by the boot task without a sign-in; run [51533830002](https://github.com/Deep-Sixed/Dreaming/actions/runs/51533830002) then passed. |
+| Multi-repository version, one repository | P70 | **Passed** 2026-12-24 | Commit `7c7106f`, serving Dreaming. A dry run planned one launch and started nothing. Run [51545415698](https://github.com/Deep-Sixed/Dreaming/actions/runs/51545415698) passed 145 tests across a controller restart and a SIGKILL. Cancelled during a job ([51546107798](https://github.com/Deep-Sixed/Dreaming/actions/runs/51546107798)) and before pickup ([51546304978](https://github.com/Deep-Sixed/Dreaming/actions/runs/51546304978)): no worker, container or registration file left. Not repeated: the host restart. |
 | Cleanup | P70 | **Passed** | No worker unit, container or credential file left after any of these runs. |
 | Production activation | P70, Dreaming only | **Authorized** 2026-12-23 | Active since 2026-12-24. Every other repository: not authorized. |
 
@@ -139,11 +140,10 @@ containers for trusted CI, microVMs for untrusted or higher-risk work.
 - Untrusted public pull requests stay on GitHub-hosted runners until the owner decides
   otherwise.
 - Moving OmniLink's production CI onto RunnerPool needs the owner's approval.
-- One host serves one repository: each controller handles a single repository and holds a
-  host-wide launcher lock. Supporting several repositories from one controller, under a shared
-  host budget, is the next development priority.
-- The Dreaming service uses a container-only copy of `controller/runnerpool` with its own file
-  paths, kept on P70 and not in this repository. Multi-repository support should replace it.
+- One controller can serve several repositories under a shared host budget
+  ([how](controller/runnerpoold/README.md#several-repositories)). P70 runs that version with the
+  standard launcher, for Dreaming only. Two or more repositories at once are covered by automated
+  tests only.
 - A host restart during an active job, and microVM workers running real jobs under this
   controller, are not yet qualified.
 - Firecracker memory admission has allowed one VM live; refusing VMs under memory pressure is
