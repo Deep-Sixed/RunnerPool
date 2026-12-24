@@ -95,7 +95,7 @@ impl<F: Forge, B: Backend, C: Clock> Controller<F, B, C> {
         let now = self.clock.now();
         let colab = if self.cfg.colab.is_some() {
             match units.as_deref() {
-                Some(live_units) => match self.backend.colab_snapshot(live_units, now).await {
+                Some(live_units) => match self.backend.colab_snapshot(live_units, now, self.dry_run).await {
                     Ok(snap) => snap,
                     Err(e) => {
                         warn!(error = %e, "Colab telemetry unavailable; Colab overflow deferred");
@@ -219,7 +219,11 @@ impl<F: Forge, B: Backend, C: Clock> Controller<F, B, C> {
                     }
                     Err(LaunchError::Throttled { status, detail }) => {
                         if let Some(cc) = &self.cfg.colab {
+                            let until = now.saturating_add(cc.throttle_cooldown_s);
                             self.memory.colab_throttled(now, cc.throttle_cooldown_s);
+                            if let Err(pe) = self.backend.record_colab_throttle(until).await {
+                                warn!(error = %pe, "failed to persist Colab cooldown deadline");
+                            }
                         } else {
                             self.memory.launch_failed(pool, now);
                         }

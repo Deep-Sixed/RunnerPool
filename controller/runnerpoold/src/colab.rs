@@ -53,6 +53,8 @@ pub struct ColabSnapshot {
     pub total_remote_assignments: u32,
     pub foreign_assignments: u32,
     pub owned_runtimes: Vec<OwnedRuntimeInfo>,
+    /// Persisted provider cooldown deadline (Unix seconds), surviving controller restarts.
+    pub throttled_until: Option<u64>,
 }
 
 /// One Colab runtime owned by this controller instance.
@@ -112,9 +114,7 @@ impl AuthorizedUserCreds {
                 bail!("Colab credentials type must be \"authorized_user\", got {t:?}");
             }
         }
-        if raw.client_id.trim().is_empty()
-            || raw.client_secret.trim().is_empty()
-            || raw.refresh_token.trim().is_empty()
+        if raw.client_id.trim().is_empty() || raw.client_secret.trim().is_empty() || raw.refresh_token.trim().is_empty()
         {
             bail!("Colab credentials JSON must contain non-empty client_id, client_secret, and refresh_token");
         }
@@ -230,9 +230,7 @@ struct GetUnassignWire {
 }
 
 pub fn strip_xssi(body: &str) -> &str {
-    body.strip_prefix(XSSI_PREFIX_LF)
-        .or_else(|| body.strip_prefix(XSSI_PREFIX_CRLF))
-        .unwrap_or(body)
+    body.strip_prefix(XSSI_PREFIX_LF).or_else(|| body.strip_prefix(XSSI_PREFIX_CRLF)).unwrap_or(body)
 }
 
 fn url_encode_component(s: &str) -> String {
@@ -279,11 +277,7 @@ fn valid_endpoint(ep: &str) -> bool {
 
 fn truncate_snippet(s: &str, max: usize) -> String {
     let trimmed = s.trim();
-    if trimmed.len() <= max {
-        trimmed.to_string()
-    } else {
-        format!("{}...", &trimmed[..max])
-    }
+    if trimmed.len() <= max { trimmed.to_string() } else { format!("{}...", &trimmed[..max]) }
 }
 
 /// Direct HTTP client for Google Colab's Tunnel API (`/tun/m/*`) + OAuth2 refresh.
@@ -345,7 +339,8 @@ impl ColabClient {
         }
         let token = Secret::new(parsed.access_token);
         let ttl = parsed.expires_in.max(60);
-        *cache = Some(CachedAccessToken { token: token.clone(), expires_at: Instant::now() + Duration::from_secs(ttl) });
+        *cache =
+            Some(CachedAccessToken { token: token.clone(), expires_at: Instant::now() + Duration::from_secs(ttl) });
         Ok(token)
     }
 
@@ -459,10 +454,9 @@ impl ColabClient {
                 token_expires_in_seconds: proxy.token_expires_in_seconds,
             });
         }
-        let xsrf = get_wire
-            .token
-            .filter(|t| !t.is_empty())
-            .ok_or_else(|| ColabError::Unavailable("GET /tun/m/assign returned neither assignment nor XSRF token".into()))?;
+        let xsrf = get_wire.token.filter(|t| !t.is_empty()).ok_or_else(|| {
+            ColabError::Unavailable("GET /tun/m/assign returned neither assignment nor XSRF token".into())
+        })?;
 
         let (post_status, post_text) = self.send_tunnel(reqwest::Method::POST, &url, Some(&xsrf)).await?;
         if matches!(post_status, StatusCode::SERVICE_UNAVAILABLE | StatusCode::PRECONDITION_FAILED) {
@@ -522,6 +516,8 @@ struct PersistedState {
     instance: String,
     next_uid_seq: u64,
     runtimes: Vec<PersistedRuntime>,
+    #[serde(default)]
+    throttled_until: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -570,14 +566,15 @@ impl ColabManager {
 
     fn load_state(&self) -> Result<PersistedState, ColabError> {
         let path = &self.cfg.state_file;
-        let mut file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(path)
-        {
+        let mut file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(PersistedState { instance: self.instance.clone(), next_uid_seq: 1, runtimes: Vec::new() });
+                return Ok(PersistedState {
+                    instance: self.instance.clone(),
+                    next_uid_seq: 1,
+                    runtimes: Vec::new(),
+                    throttled_until: None,
+                });
             }
             Err(e) => return Err(ColabError::Unavailable(format!("opening {}: {e}", path.display()))),
         };
@@ -604,31 +601,54 @@ impl ColabManager {
     fn save_state(&self, state: &PersistedState) -> Result<(), ColabError> {
         let path = &self.cfg.state_file;
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| ColabError::Unavailable(format!("creating {}: {e}", parent.display())))?;
+            if !parent.exists() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| ColabError::Unavailable(format!("creating {}: {e}", parent.display())))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                }
+            }
         }
-        let bytes = serde_json::to_vec_pretty(state)
-            .map_err(|e| ColabError::Unavailable(format!("serializing state: {e}")))?;
-        let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&tmp)
-            .map_err(|e| ColabError::Unavailable(format!("creating {}: {e}", tmp.display())))?;
-        f.write_all(&bytes).map_err(|e| ColabError::Unavailable(format!("writing {}: {e}", tmp.display())))?;
-        f.sync_all().map_err(|e| ColabError::Unavailable(format!("syncing {}: {e}", tmp.display())))?;
-        drop(f);
-        std::fs::rename(&tmp, path)
-            .map_err(|e| ColabError::Unavailable(format!("renaming {} -> {}: {e}", tmp.display(), path.display())))?;
-        Ok(())
+        let bytes =
+            serde_json::to_vec_pretty(state).map_err(|e| ColabError::Unavailable(format!("serializing state: {e}")))?;
+        let nonce: u32 = rand::random();
+        let tmp = path.with_extension(format!("json.tmp.{}.{nonce:08x}", std::process::id()));
+        let write_and_rename = || -> Result<(), ColabError> {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&tmp)
+                .map_err(|e| ColabError::Unavailable(format!("creating {}: {e}", tmp.display())))?;
+            f.write_all(&bytes).map_err(|e| ColabError::Unavailable(format!("writing {}: {e}", tmp.display())))?;
+            f.sync_all().map_err(|e| ColabError::Unavailable(format!("syncing {}: {e}", tmp.display())))?;
+            drop(f);
+            std::fs::rename(&tmp, path).map_err(|e| {
+                ColabError::Unavailable(format!("renaming {} -> {}: {e}", tmp.display(), path.display()))
+            })?;
+            if let Some(parent) = path.parent() {
+                if let Ok(dir) = std::fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+            }
+            Ok(())
+        };
+        let res = write_and_rename();
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        res
     }
 
     /// Queries Colab assignments + CCU balance (strict `unknown != empty`) and reconciles
     /// durable owned-runtime state against live systemd units.
-    pub async fn snapshot(&self, live_units: &[Unit], now: u64) -> Result<ColabSnapshot, ColabError> {
+    ///
+    /// When `read_only` is `true` (e.g. `runnerpoold once` without `--apply` or
+    /// `runnerpoold run --dry-run`), the state file is strictly read and never modified.
+    pub async fn snapshot(&self, live_units: &[Unit], now: u64, read_only: bool) -> Result<ColabSnapshot, ColabError> {
         let (assignments, ccu) = tokio::try_join!(self.client.list_assignments(), self.client.ccu_info())?;
         if assignments.len() as u32 != ccu.assignments_count {
             return Err(ColabError::Unavailable(format!(
@@ -638,11 +658,8 @@ impl ColabManager {
             )));
         }
 
-        let live_names: HashSet<&str> = live_units
-            .iter()
-            .filter(|u| u.state != UnitState::Failed)
-            .map(|u| u.name.full.as_str())
-            .collect();
+        let live_names: HashSet<&str> =
+            live_units.iter().filter(|u| u.state != UnitState::Failed).map(|u| u.name.full.as_str()).collect();
         let remote_by_ep: HashMap<&str, &RemoteAssignment> =
             assignments.iter().map(|a| (a.endpoint.as_str(), a)).collect();
 
@@ -664,7 +681,12 @@ impl ColabManager {
                 rt.last_active_at = now;
             }
         }
-        self.save_state(&state)?;
+        if state.throttled_until.is_some_and(|until| until <= now) {
+            state.throttled_until = None;
+        }
+        if !read_only {
+            self.save_state(&state)?;
+        }
 
         let owned_runtimes: Vec<OwnedRuntimeInfo> = state
             .runtimes
@@ -687,12 +709,25 @@ impl ColabManager {
             total_remote_assignments: total,
             foreign_assignments: total.saturating_sub(owned_count),
             owned_runtimes,
+            throttled_until: state.throttled_until,
         })
+    }
+
+    /// Persists the provider allocation circuit-breaker deadline so it survives restarts.
+    pub async fn record_throttle(&self, until: u64) -> Result<(), ColabError> {
+        let _inner = self.inner.lock().await;
+        let mut state = self.load_state()?;
+        let merged = state.throttled_until.map_or(until, |prev| prev.max(until));
+        state.throttled_until = Some(merged);
+        self.save_state(&state)
     }
 
     /// Places one disposable worker onto an existing warm runtime of the same pool & shape
     /// (bin-packing onto the fullest warm runtime first so idle runtimes drain sooner), or
     /// assigns one new Colab runtime with zero retries when no warm slot exists.
+    ///
+    /// If persisting ownership fails after a brand-new `assign`, the newly created runtime is
+    /// immediately unassigned (rolled back) so it cannot become an untracked billing orphan.
     pub async fn allocate_worker_slot(
         &self,
         pool: &Pool,
@@ -720,6 +755,7 @@ impl ColabManager {
             .max_by_key(|(_, rt)| (rt.workers.len(), std::cmp::Reverse(rt.created_at)))
             .map(|(i, _)| i);
 
+        let mut newly_assigned_endpoint: Option<String> = None;
         let (endpoint, proxy) = if let Some(idx) = chosen_idx {
             let ep = state.runtimes[idx].endpoint.clone();
             let proxy = inner.proxies.get(&ep).cloned().expect("checked above");
@@ -734,6 +770,7 @@ impl ColabManager {
                 )));
             }
             let assigned = self.client.assign(shape).await?;
+            newly_assigned_endpoint = Some(assigned.endpoint.clone());
             let proxy = CachedProxy { url: assigned.proxy_url, token: assigned.proxy_token };
             inner.proxies.insert(assigned.endpoint.clone(), proxy.clone());
             state.runtimes.push(PersistedRuntime {
@@ -751,7 +788,20 @@ impl ColabManager {
         let seq = state.next_uid_seq.max(1);
         state.next_uid_seq = seq.saturating_add(1);
         let unix_user = format!("rp-w{seq}");
-        self.save_state(&state)?;
+        if let Err(save_err) = self.save_state(&state) {
+            if let Some(ep) = newly_assigned_endpoint {
+                inner.proxies.remove(&ep);
+                return match self.client.unassign(&ep).await {
+                    Ok(()) => Err(ColabError::Unavailable(format!(
+                        "persisting colab state failed ({save_err}); rolled back newly assigned runtime {ep}"
+                    ))),
+                    Err(unassign_err) => Err(ColabError::Unavailable(format!(
+                        "persisting colab state failed ({save_err}); rollback unassign of {ep} also failed ({unassign_err})"
+                    ))),
+                };
+            }
+            return Err(save_err);
+        }
 
         Ok(ColabWorkerLease {
             endpoint,
@@ -777,11 +827,8 @@ impl ColabManager {
     /// zero live worker units. Returns `Ok(false)` if refused because a worker is still live
     /// or the endpoint is not owned by this controller.
     pub async fn drain_runtime(&self, endpoint: &str, live_units: &[Unit]) -> Result<bool, ColabError> {
-        let live_names: HashSet<&str> = live_units
-            .iter()
-            .filter(|u| u.state != UnitState::Failed)
-            .map(|u| u.name.full.as_str())
-            .collect();
+        let live_names: HashSet<&str> =
+            live_units.iter().filter(|u| u.state != UnitState::Failed).map(|u| u.name.full.as_str()).collect();
 
         let mut inner = self.inner.lock().await;
         let mut state = self.load_state()?;
@@ -807,11 +854,11 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex as StdMutex};
 
+    use axum::Router;
     use axum::extract::{Path as AxumPath, Query, State};
     use axum::http::HeaderMap;
     use axum::response::{IntoResponse, Response};
     use axum::routing::{get, post};
-    use axum::{Router};
     use serde_json::json;
 
     #[derive(Default)]
@@ -827,6 +874,7 @@ mod tests {
         assign_posts: usize,
         unassigns: Vec<String>,
         oauth_calls: usize,
+        create_dir_on_assign: Option<std::path::PathBuf>,
     }
 
     #[derive(Clone)]
@@ -919,6 +967,9 @@ mod tests {
         let ep = format!("m-s-test{}", s.next_ep);
         let shape = if q.get("shape").map(String::as_str) == Some("hm") { 1 } else { 0 };
         s.assignments.push((ep.clone(), shape));
+        if let Some(dir) = &s.create_dir_on_assign {
+            let _ = std::fs::create_dir_all(dir);
+        }
         (
             StatusCode::OK,
             xssi(json!({
@@ -952,7 +1003,8 @@ mod tests {
     }
 
     async fn start_mock() -> (MockColab, String) {
-        let mock = MockColab(Arc::new(StdMutex::new(MockColabState { balance: 390.25, rate: 0.08, ..Default::default() })));
+        let mock =
+            MockColab(Arc::new(StdMutex::new(MockColabState { balance: 390.25, rate: 0.08, ..Default::default() })));
         let app = Router::new()
             .route("/oauth2/token", post(mock_oauth))
             .route("/tun/m/assignments", get(mock_assignments))
@@ -999,7 +1051,12 @@ mod tests {
         let creds = test_creds();
         let dbg = format!("{creds:?}");
         assert!(!dbg.contains("csec") && !dbg.contains("rt-secret"));
-        assert!(AuthorizedUserCreds::from_json(r#"{"type":"service_account","client_id":"a","client_secret":"b","refresh_token":"c"}"#).is_err());
+        assert!(
+            AuthorizedUserCreds::from_json(
+                r#"{"type":"service_account","client_id":"a","client_secret":"b","refresh_token":"c"}"#
+            )
+            .is_err()
+        );
     }
 
     #[tokio::test]
@@ -1048,7 +1105,7 @@ mod tests {
         let pool = test_pool("cb", ColabShape::Standard, 2);
 
         // Initial snapshot sees the foreign session, 0 owned.
-        let snap = mgr.snapshot(&[], 1000).await.unwrap();
+        let snap = mgr.snapshot(&[], 1000, false).await.unwrap();
         assert_eq!(snap.total_remote_assignments, 1);
         assert_eq!(snap.foreign_assignments, 1);
         assert!(snap.owned_runtimes.is_empty());
@@ -1076,15 +1133,90 @@ mod tests {
 
         // Inventory mismatch fails closed (`unknown != empty`).
         mock.0.lock().unwrap().override_ccu_count = Some(99);
-        assert!(mgr.snapshot(std::slice::from_ref(&u1), 1020).await.is_err());
+        assert!(mgr.snapshot(std::slice::from_ref(&u1), 1020, false).await.is_err());
         mock.0.lock().unwrap().override_ccu_count = None;
 
         // Once workers exit, drain unassigns ONLY our owned endpoint and leaves browser1 intact.
         assert!(mgr.drain_runtime(&l1.endpoint, &[]).await.unwrap());
         assert_eq!(mock.0.lock().unwrap().unassigns, vec![l1.endpoint]);
-        let snap_after = mgr.snapshot(&[], 1100).await.unwrap();
+        let snap_after = mgr.snapshot(&[], 1100, false).await.unwrap();
         assert_eq!(snap_after.total_remote_assignments, 1);
         assert_eq!(snap_after.foreign_assignments, 1);
         assert!(snap_after.owned_runtimes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dry_run_snapshot_is_strictly_read_only_and_cooldown_persists_across_restarts() {
+        let (_mock, url) = start_mock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("nested/colab-runtimes.json");
+        let cfg = ColabConfig {
+            credentials_file: dir.path().join("unused"),
+            min_compute_units: 50.0,
+            max_runtimes: 2,
+            idle_drain_s: 60,
+            max_runtime_s: 3600,
+            throttle_cooldown_s: 1800,
+            state_file: state_path.clone(),
+            domain: url.clone(),
+            token_url: format!("{url}/oauth2/token"),
+            worker_helper: "/bin/true".into(),
+            runner_version: "2.339.1".into(),
+        };
+        let mgr = ColabManager::new("p70a".into(), cfg.clone(), test_creds()).unwrap();
+
+        // Read-only snapshot must NOT create the state file or parent directory.
+        let snap = mgr.snapshot(&[], 1000, true).await.unwrap();
+        assert!(snap.throttled_until.is_none());
+        assert!(!state_path.exists(), "dry-run must not create state file");
+        assert!(!state_path.parent().unwrap().exists(), "dry-run must not create parent dir");
+
+        // Record throttle cooldown, then verify read-only snapshot does not mutate mtime/content
+        // and a fresh manager (simulated restart) still observes the persisted cooldown.
+        mgr.record_throttle(2800).await.unwrap();
+        let raw_before = std::fs::read(&state_path).unwrap();
+        let snap_ro = mgr.snapshot(&[], 3000, true).await.unwrap();
+        assert!(snap_ro.throttled_until.is_none(), "expired in memory view");
+        assert_eq!(std::fs::read(&state_path).unwrap(), raw_before, "read-only snapshot left file untouched");
+
+        let restarted = ColabManager::new("p70a".into(), cfg, test_creds()).unwrap();
+        let snap_restarted = restarted.snapshot(&[], 1500, true).await.unwrap();
+        assert_eq!(snap_restarted.throttled_until, Some(2800), "cooldown survived restart");
+    }
+
+    #[tokio::test]
+    async fn failed_state_save_after_assign_rolls_back_newly_assigned_runtime_only() {
+        let (mock, url) = start_mock().await;
+        mock.0.lock().unwrap().assignments.push(("m-s-browser-personal".into(), 0));
+
+        // State file does not exist during load_state(), then the mock creates a directory at
+        // state_file during POST /tun/m/assign so atomic rename() deterministically fails with
+        // EISDIR (even under uid 0), forcing post-assign rollback!
+        let dir = tempfile::tempdir().unwrap();
+        let bad_state_path = dir.path().join("colab-runtimes.json");
+        mock.0.lock().unwrap().create_dir_on_assign = Some(bad_state_path.clone());
+
+        let cfg = ColabConfig {
+            credentials_file: dir.path().join("unused"),
+            min_compute_units: 50.0,
+            max_runtimes: 2,
+            idle_drain_s: 60,
+            max_runtime_s: 3600,
+            throttle_cooldown_s: 1800,
+            state_file: bad_state_path,
+            domain: url.clone(),
+            token_url: format!("{url}/oauth2/token"),
+            worker_helper: "/bin/true".into(),
+            runner_version: "2.339.1".into(),
+        };
+        let mgr = ColabManager::new("p70a".into(), cfg, test_creds()).unwrap();
+        let pool = test_pool("cb", ColabShape::Standard, 2);
+
+        let err = mgr.allocate_worker_slot(&pool, "rp-c-p70a-cb-11111111", 1000).await.unwrap_err();
+        assert!(err.to_string().contains("rolled back newly assigned runtime m-s-test1"), "{err}");
+        let st = mock.0.lock().unwrap();
+        assert_eq!(st.assign_posts, 1, "assign succeeded before save failed");
+        assert_eq!(st.unassigns, vec!["m-s-test1"], "newly assigned runtime immediately rolled back");
+        assert_eq!(st.assignments, vec![("m-s-browser-personal".into(), 0)], "personal session untouched");
     }
 }

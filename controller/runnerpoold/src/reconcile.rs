@@ -563,8 +563,7 @@ pub fn plan(cfg: &Config, obs: &Observation, mem: &mut Memory) -> Plan {
                 let quiet = now.saturating_sub(mem.last_demand[&pool.name]);
                 if quiet >= t.scale_in_idle_s {
                     let excess = (supply - want).min(st.idle) as usize;
-                    let mut idle: Vec<&&Worker> =
-                        pool_workers[idx].iter().filter(|w| w.phase == Phase::Idle).collect();
+                    let mut idle: Vec<&&Worker> = pool_workers[idx].iter().filter(|w| w.phase == Phase::Idle).collect();
                     idle.sort_by_key(|w| std::cmp::Reverse(w.age)); // oldest first
                     for w in idle.into_iter().take(excess) {
                         let (repo, r) = w.runner.expect("idle workers have a runner");
@@ -604,7 +603,11 @@ pub fn plan(cfg: &Config, obs: &Observation, mem: &mut Memory) -> Plan {
                         }
                     }
                     let mut runtimes_used = snap.owned_runtimes.len() as u32;
-                    let throttled_until = mem.colab_throttled_until.filter(|&u| u > now);
+                    let throttled_until = [mem.colab_throttled_until, snap.throttled_until]
+                        .into_iter()
+                        .flatten()
+                        .max()
+                        .filter(|&u| u > now);
 
                     while let Some(n) = colab_needs
                         .iter_mut()
@@ -653,12 +656,7 @@ pub fn plan(cfg: &Config, obs: &Observation, mem: &mut Memory) -> Plan {
                         } else {
                             format!(
                                 "pool {}: {} more wanted, {} fit (pool max {}, {} running, {} not ours)",
-                                n.pool.name,
-                                n.wanted,
-                                n.granted,
-                                n.pool.max,
-                                n.live,
-                                p.pools[n.status].others_of_kind
+                                n.pool.name, n.wanted, n.granted, n.pool.max, n.live, p.pools[n.status].others_of_kind
                             )
                         };
                         p.notes.push(note);

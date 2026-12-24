@@ -38,8 +38,10 @@ pub trait Backend {
     async fn reset_failed(&self, name: &WorkerName) -> Result<()>;
     async fn vm_memory_snapshot(&self) -> Result<Option<VmMemorySnapshot>>;
     /// Colab account & owned-runtime snapshot. `Ok(None)` when Colab is not configured;
-    /// `Err` fails closed (`unknown != empty`).
-    async fn colab_snapshot(&self, live_units: &[Unit], now: u64) -> Result<Option<ColabSnapshot>>;
+    /// `Err` fails closed (`unknown != empty`). When `read_only` is `true`, no state is written.
+    async fn colab_snapshot(&self, live_units: &[Unit], now: u64, read_only: bool) -> Result<Option<ColabSnapshot>>;
+    /// Persists the Colab allocation cooldown deadline across restarts.
+    async fn record_colab_throttle(&self, until: u64) -> Result<()>;
     /// Unassigns one owned Colab runtime once it has zero live workers.
     async fn drain_colab_runtime(&self, endpoint: &str) -> Result<()>;
 }
@@ -317,11 +319,19 @@ impl Backend for Systemd {
         Ok(Some(VmMemorySnapshot { linux_available_bytes, windows_available_bytes, cgroup_used_bytes, cgroup_count }))
     }
 
-    async fn colab_snapshot(&self, live_units: &[Unit], now: u64) -> Result<Option<ColabSnapshot>> {
+    async fn colab_snapshot(&self, live_units: &[Unit], now: u64, read_only: bool) -> Result<Option<ColabSnapshot>> {
         let Some(mgr) = self.colab.as_ref() else {
             return Ok(None);
         };
-        Ok(Some(mgr.snapshot(live_units, now).await?))
+        Ok(Some(mgr.snapshot(live_units, now, read_only).await?))
+    }
+
+    async fn record_colab_throttle(&self, until: u64) -> Result<()> {
+        let Some(mgr) = self.colab.as_ref() else {
+            return Ok(());
+        };
+        mgr.record_throttle(until).await?;
+        Ok(())
     }
 
     async fn drain_colab_runtime(&self, endpoint: &str) -> Result<()> {

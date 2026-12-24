@@ -312,3 +312,64 @@ async fn colab_worker_cancellation_and_never_online_timeout_clean_up() {
     assert!(matches!(p.plan.actions.as_slice(), [Action::Retire { name, .. }] if name.full == rep));
     assert!(colab_workers(&w).is_empty());
 }
+
+#[tokio::test]
+async fn dry_run_is_strictly_read_only_for_colab_state() {
+    let w = World::new().await;
+    let mut c = w.controller(COLAB_STANDALONE);
+    c.dry_run = true;
+    w.gh.queue(&["runnerpool-colab-exp"]);
+
+    let p = c.tick().await;
+    assert_eq!(count_launches(&p, Kind::Colab), 1, "dry-run still plans");
+    assert!(p.outcomes.is_empty(), "dry-run applies nothing");
+    assert_eq!(w.host.st().colab_state_writes, 0, "dry-run must never write Colab state");
+    assert_eq!(w.host.st().colab_assign_calls, 0);
+}
+
+#[tokio::test]
+async fn provider_cooldown_persists_across_controller_restarts() {
+    let w = World::new().await;
+    let mut first = w.controller(COLAB_STANDALONE);
+    w.gh.queue(&["runnerpool-colab-exp"]);
+    w.host.st().colab_throttle_assign = Some(503);
+    first.tick().await;
+    assert_eq!(w.host.st().colab_assign_calls, 1);
+    drop(first); // controller restarts with empty in-memory Memory
+
+    let mut second = w.controller(COLAB_STANDALONE);
+    w.clock.advance(600);
+    let p = second.tick().await;
+    assert_eq!(count_launches(&p, Kind::Colab), 0, "persisted cooldown blocks new assign after restart");
+    assert_eq!(w.host.st().colab_assign_calls, 1);
+    assert!(p.plan.notes.iter().any(|n| n.contains("circuit breaker active")));
+
+    // After cooldown expires, allocation resumes cleanly.
+    w.clock.advance(1200);
+    w.host.st().colab_throttle_assign = None;
+    let p = second.tick().await;
+    assert_eq!(count_launches(&p, Kind::Colab), 1);
+}
+
+#[tokio::test]
+async fn reboot_recovery_drains_owned_orphans_without_touching_personal_sessions() {
+    let w = World::new().await;
+    w.host.st().colab_foreign_endpoints.push("m-s-personal-colab".into());
+    let mut before_reboot = w.controller(COLAB_STANDALONE);
+    w.gh.queue(&["runnerpool-colab-exp"]);
+    before_reboot.tick().await;
+    let owned_ep = w.host.st().colab_runtimes[0].endpoint.clone();
+    drop(before_reboot);
+
+    // Simulate host reboot: systemd units vanish, queued job cancelled, persistent state survives.
+    w.host.st().units.clear();
+    w.gh.hub().jobs.clear();
+    w.gh.hub().runners.clear();
+    w.clock.advance(150);
+
+    let mut after_reboot = w.controller(COLAB_STANDALONE);
+    let p = after_reboot.tick().await;
+    assert_eq!(p.plan.actions, vec![Action::DrainColabRuntime { endpoint: owned_ep.clone() }]);
+    assert_eq!(w.host.st().colab_drains, vec![owned_ep]);
+    assert_eq!(w.host.st().colab_foreign_endpoints, vec!["m-s-personal-colab"]);
+}

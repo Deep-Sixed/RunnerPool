@@ -281,6 +281,8 @@ pub struct HostState {
     pub colab_assign_calls: usize,
     pub colab_drains: Vec<String>,
     pub colab_next_ep: u64,
+    pub colab_throttled_until: Option<u64>,
+    pub colab_state_writes: usize,
 }
 
 #[derive(Clone)]
@@ -334,12 +336,8 @@ impl Backend for SimHost {
             let shape = pool.colab_shape();
             let max_workers = pool.colab_workers_per_runtime();
             let max_runtime_s = s.colab_max_runtime_s;
-            let live_names: std::collections::HashSet<String> = s
-                .units
-                .iter()
-                .filter(|u| u.state != UnitState::Failed)
-                .map(|u| u.name.full.clone())
-                .collect();
+            let live_names: std::collections::HashSet<String> =
+                s.units.iter().filter(|u| u.state != UnitState::Failed).map(|u| u.name.full.clone()).collect();
             for rt in &mut s.colab_runtimes {
                 rt.workers.retain(|w| live_names.contains(w));
             }
@@ -397,56 +395,79 @@ impl Backend for SimHost {
     async fn vm_memory_snapshot(&self) -> Result<Option<VmMemorySnapshot>> {
         Ok(self.st().vm_memory.clone())
     }
-    async fn colab_snapshot(&self, live_units: &[Unit], now: u64) -> Result<Option<ColabSnapshot>> {
+    async fn colab_snapshot(&self, live_units: &[Unit], now: u64, read_only: bool) -> Result<Option<ColabSnapshot>> {
         let mut s = self.st();
         if s.colab_fail_snapshot {
             bail!("colab: simulated telemetry failure");
         }
-        let live_names: std::collections::HashSet<&str> = live_units
-            .iter()
-            .filter(|u| u.state != UnitState::Failed)
-            .map(|u| u.name.full.as_str())
-            .collect();
-        for rt in &mut s.colab_runtimes {
-            rt.workers.retain(|w| live_names.contains(w.as_str()));
-            if !rt.workers.is_empty() {
-                rt.last_active_at = now;
+        let live_names: std::collections::HashSet<&str> =
+            live_units.iter().filter(|u| u.state != UnitState::Failed).map(|u| u.name.full.as_str()).collect();
+        let owned_runtimes: Vec<OwnedRuntimeInfo> = if read_only {
+            s.colab_runtimes
+                .iter()
+                .map(|rt| {
+                    let live_workers = rt.workers.iter().filter(|w| live_names.contains(w.as_str())).count() as u32;
+                    let last_active_at = if live_workers > 0 { now } else { rt.last_active_at };
+                    OwnedRuntimeInfo {
+                        endpoint: rt.endpoint.clone(),
+                        pool: rt.pool.clone(),
+                        shape: rt.shape,
+                        created_at: rt.created_at,
+                        last_active_at,
+                        live_workers,
+                        max_workers: rt.max_workers,
+                    }
+                })
+                .collect()
+        } else {
+            s.colab_state_writes += 1;
+            for rt in &mut s.colab_runtimes {
+                rt.workers.retain(|w| live_names.contains(w.as_str()));
+                if !rt.workers.is_empty() {
+                    rt.last_active_at = now;
+                }
             }
-        }
-        let owned_runtimes: Vec<OwnedRuntimeInfo> = s
-            .colab_runtimes
-            .iter()
-            .map(|rt| OwnedRuntimeInfo {
-                endpoint: rt.endpoint.clone(),
-                pool: rt.pool.clone(),
-                shape: rt.shape,
-                created_at: rt.created_at,
-                last_active_at: rt.last_active_at,
-                live_workers: rt.workers.len() as u32,
-                max_workers: rt.max_workers,
-            })
-            .collect();
+            if s.colab_throttled_until.is_some_and(|u| u <= now) {
+                s.colab_throttled_until = None;
+            }
+            s.colab_runtimes
+                .iter()
+                .map(|rt| OwnedRuntimeInfo {
+                    endpoint: rt.endpoint.clone(),
+                    pool: rt.pool.clone(),
+                    shape: rt.shape,
+                    created_at: rt.created_at,
+                    last_active_at: rt.last_active_at,
+                    live_workers: rt.workers.len() as u32,
+                    max_workers: rt.max_workers,
+                })
+                .collect()
+        };
         let foreign = s.colab_foreign_endpoints.len() as u32;
         let total = owned_runtimes.len() as u32 + foreign;
+        let throttled_until = s.colab_throttled_until.filter(|&u| u > now);
         Ok(Some(ColabSnapshot {
             balance: s.colab_balance,
             consumption_rate_hourly: 0.08 * owned_runtimes.len() as f64,
             total_remote_assignments: total,
             foreign_assignments: foreign,
             owned_runtimes,
+            throttled_until,
         }))
+    }
+    async fn record_colab_throttle(&self, until: u64) -> Result<()> {
+        let mut s = self.st();
+        s.colab_state_writes += 1;
+        s.colab_throttled_until = Some(s.colab_throttled_until.map_or(until, |p| p.max(until)));
+        Ok(())
     }
     async fn drain_colab_runtime(&self, endpoint: &str) -> Result<()> {
         let mut s = self.st();
         let Some(pos) = s.colab_runtimes.iter().position(|r| r.endpoint == endpoint) else {
             bail!("refusing to drain unowned endpoint {endpoint}");
         };
-        let live_names: std::collections::HashSet<String> = s
-            .units
-            .iter()
-            .filter(|u| u.state != UnitState::Failed)
-            .map(|u| u.name.full.clone())
-            .collect();
+        let live_names: std::collections::HashSet<String> =
+            s.units.iter().filter(|u| u.state != UnitState::Failed).map(|u| u.name.full.clone()).collect();
         s.colab_runtimes[pos].workers.retain(|w| live_names.contains(w));
         if !s.colab_runtimes[pos].workers.is_empty() {
             bail!("refusing to drain busy runtime {endpoint}");

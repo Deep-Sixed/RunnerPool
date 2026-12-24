@@ -217,7 +217,7 @@ fn default_colab_throttle_cooldown_s() -> u64 {
     1800
 }
 fn default_colab_state_file() -> PathBuf {
-    "/run/runnerpool/colab-runtimes.json".into()
+    "/var/lib/runnerpool/colab-runtimes.json".into()
 }
 fn default_colab_domain() -> String {
     "https://colab.research.google.com".into()
@@ -322,9 +322,7 @@ impl Config {
             if c.throttle_cooldown_s < 30 {
                 bail!("colab.throttle_cooldown_s must be at least 30 seconds");
             }
-            if c.runner_version.is_empty()
-                || !c.runner_version.chars().all(|ch| ch.is_ascii_digit() || ch == '.')
-            {
+            if c.runner_version.is_empty() || !c.runner_version.chars().all(|ch| ch.is_ascii_digit() || ch == '.') {
                 bail!("colab.runner_version {:?} must be a numeric version like 2.339.1", c.runner_version);
             }
         }
@@ -568,7 +566,8 @@ memory_mib = 5120
         assert_eq!(c_hm.pools[1].colab_workers_per_runtime(), 4);
 
         // Missing [colab] section rejected.
-        let no_section = format!("{OK}\n[[pool]]\nname = \"cb\"\nkind = \"colab\"\nlabel = \"runnerpool-cb\"\nmax = 2\n");
+        let no_section =
+            format!("{OK}\n[[pool]]\nname = \"cb\"\nkind = \"colab\"\nlabel = \"runnerpool-cb\"\nmax = 2\n");
         assert!(Config::parse(&no_section).is_err());
 
         // Mismatched capabilities on shared label rejected.
