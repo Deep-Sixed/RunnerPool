@@ -24,6 +24,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::backend::VmMemorySnapshot;
+use crate::colab::ColabSnapshot;
 use crate::config::{Config, Pool};
 use crate::forge::ForgeJob;
 use crate::model::{GhRunner, Kind, Unit, UnitState, WorkerName, new_id};
@@ -37,6 +38,8 @@ pub struct Observation {
     pub repos: BTreeMap<String, RepoState>,
     /// Host telemetry required for VM admission. None means unknown and fails closed.
     pub vm_memory: Option<VmMemorySnapshot>,
+    /// Colab account & runtime telemetry. None means unconfigured or unknown (fails closed).
+    pub colab: Option<ColabSnapshot>,
 }
 
 /// One repository as GitHub reported it. `None` means unknown.
@@ -59,6 +62,9 @@ pub struct Memory {
     pub failures: HashMap<String, (u32, u64)>,
     /// When a launch was last planned for each pool, to share a full budget in turn.
     pub last_launch: HashMap<String, u64>,
+    /// Circuit breaker: do not allocate new Colab runtimes before this Unix timestamp
+    /// (set immediately on HTTP 503/412 from `/tun/m/assign`).
+    pub colab_throttled_until: Option<u64>,
 }
 
 impl Memory {
@@ -70,6 +76,12 @@ impl Memory {
     }
     pub fn launch_succeeded(&mut self, pool: &str) {
         self.failures.remove(pool);
+    }
+    pub fn colab_throttled(&mut self, now: u64, cooldown_s: u64) {
+        self.colab_throttled_until = Some(now.saturating_add(cooldown_s));
+    }
+    pub fn is_colab_throttled(&self, now: u64) -> bool {
+        self.colab_throttled_until.is_some_and(|until| until > now)
     }
 }
 
@@ -85,6 +97,8 @@ pub enum Action {
     Deregister { name: String, repo: String, runner_id: u64 },
     /// Clear a failed unit's record.
     ResetFailed { name: WorkerName },
+    /// Unassign an owned Colab runtime that has zero live workers and is idle or past max_runtime_s.
+    DrainColabRuntime { endpoint: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,8 +345,11 @@ pub fn plan(cfg: &Config, obs: &Observation, mem: &mut Memory) -> Plan {
             .saturating_sub(expected.saturating_sub(memory.cgroup_used_bytes))
     });
 
-    // Per pool: note the workers it needs, or shrink after a quiet period.
-    let mut needs: Vec<Need> = Vec::new();
+    // Phase 1: Observe every pool and plan local pools first (container/vm).
+    // Local pools absorb queued jobs first; Colab overflow pools plan only for unserved
+    // overflow demand in Phase 2.
+    let mut local_needs: Vec<Need> = Vec::new();
+    let mut pool_workers: Vec<Vec<&Worker>> = Vec::with_capacity(cfg.pools.len());
     for pool in &cfg.pools {
         let mine: Vec<&Worker> = workers.iter().filter(|w| w.pool.is_some_and(|pl| pl.name == pool.name)).collect();
         let count = |ph: Phase| mine.iter().filter(|w| w.phase == ph).count() as u32;
@@ -354,16 +371,15 @@ pub fn plan(cfg: &Config, obs: &Observation, mem: &mut Memory) -> Plan {
         };
         if runners_of(&pool.repo).is_none() {
             p.pools.push(st);
+            pool_workers.push(mine);
             continue;
         }
         let Some(queued) = queued else {
             p.notes.push(format!("pool {}: queued jobs unknown; not scaling", pool.name));
             p.pools.push(st);
+            pool_workers.push(mine);
             continue;
         };
-        if queued > 0 || st.busy > 0 {
-            mem.last_demand.insert(pool.name.clone(), now);
-        }
         // Max-job duration is measured from the actual GitHub job start, not worker boot.
         if t.force_max_job {
             if let Some(max_job_s) = t.max_job_s {
@@ -393,49 +409,55 @@ pub fn plan(cfg: &Config, obs: &Observation, mem: &mut Memory) -> Plan {
             }
         }
 
-        let want = queued + pool.min_idle;
-        let supply = st.starting + st.idle;
-        if want > supply {
-            if let Some(&(n, until)) = mem.failures.get(&pool.name).filter(|f| f.1 > now) {
-                p.notes.push(format!("pool {}: {n} failed launches; waiting {} s", pool.name, until - now));
-            } else {
-                let live = mine.len() as u32;
-                needs.push(Need {
-                    pool,
-                    status: p.pools.len(),
-                    wanted: want - supply,
-                    room: pool.max.saturating_sub(live + others),
-                    live,
-                    granted: 0,
-                });
+        if pool.kind.is_local() {
+            if queued > 0 || st.busy > 0 {
+                mem.last_demand.insert(pool.name.clone(), now);
             }
-        } else if supply > want && st.idle > 0 {
-            let quiet = now.saturating_sub(mem.last_demand[&pool.name]);
-            if quiet >= t.scale_in_idle_s {
-                let excess = (supply - want).min(st.idle) as usize;
-                let mut idle: Vec<&&Worker> = mine.iter().filter(|w| w.phase == Phase::Idle).collect();
-                idle.sort_by_key(|w| std::cmp::Reverse(w.age)); // oldest first
-                for w in idle.into_iter().take(excess) {
-                    let (repo, r) = w.runner.expect("idle workers have a runner");
-                    p.actions.push(Action::Retire {
-                        name: w.unit.name.clone(),
-                        repo: repo.to_string(),
-                        runner_id: r.id,
+            let want = queued + pool.min_idle;
+            let supply = st.starting + st.idle;
+            if want > supply {
+                if let Some(&(n, until)) = mem.failures.get(&pool.name).filter(|f| f.1 > now) {
+                    p.notes.push(format!("pool {}: {n} failed launches; waiting {} s", pool.name, until - now));
+                } else {
+                    let live = mine.len() as u32;
+                    local_needs.push(Need {
+                        pool,
+                        status: p.pools.len(),
+                        wanted: want - supply,
+                        room: pool.max.saturating_sub(live + others),
+                        live,
+                        granted: 0,
                     });
                 }
-                st.retire = excess as u32;
+            } else if supply > want && st.idle > 0 {
+                let quiet = now.saturating_sub(mem.last_demand[&pool.name]);
+                if quiet >= t.scale_in_idle_s {
+                    let excess = (supply - want).min(st.idle) as usize;
+                    let mut idle: Vec<&&Worker> = mine.iter().filter(|w| w.phase == Phase::Idle).collect();
+                    idle.sort_by_key(|w| std::cmp::Reverse(w.age)); // oldest first
+                    for w in idle.into_iter().take(excess) {
+                        let (repo, r) = w.runner.expect("idle workers have a runner");
+                        p.actions.push(Action::Retire {
+                            name: w.unit.name.clone(),
+                            repo: repo.to_string(),
+                            runner_id: r.id,
+                        });
+                    }
+                    st.retire = excess as u32;
+                }
             }
         }
         p.pools.push(st);
+        pool_workers.push(mine);
     }
 
-    // Share the budget one worker at a time. A pool whose next worker does not fit is passed
-    // over, so capacity is not held empty for it.
+    // Share the host budget one local worker at a time. A pool whose next worker does not fit
+    // is passed over, so capacity is not held empty for it.
     let mib = |m: u64| m.saturating_mul(1024 * 1024);
     let budget_fits = |pool: &Pool, cpus_used: u64, mem_used: u64| {
         cpus_used + pool.cpus as u64 <= cfg.budget.cpus as u64 && mem_used + pool.memory_mib <= cfg.budget.memory_mib
     };
-    while let Some(n) = needs
+    while let Some(n) = local_needs
         .iter_mut()
         .filter(|n| n.granted < n.wanted.min(n.room) && budget_fits(n.pool, cpus_used, mem_used))
         .filter(|n| n.pool.kind != Kind::Vm || vm_memory_remaining.is_some_and(|left| left >= mib(n.pool.memory_mib)))
@@ -452,7 +474,7 @@ pub fn plan(cfg: &Config, obs: &Observation, mem: &mut Memory) -> Plan {
         }
         p.pools[n.status].launch = n.granted;
     }
-    for n in &needs {
+    for n in &local_needs {
         let pool = n.pool;
         if n.granted > 0 {
             mem.last_launch.insert(pool.name.clone(), now);
@@ -487,6 +509,177 @@ pub fn plan(cfg: &Config, obs: &Observation, mem: &mut Memory) -> Plan {
                 cfg.budget.memory_mib
             ),
         });
+    }
+
+    // Phase 2: Colab overflow pools. Compute how many queued jobs each (repo, label) local pool
+    // already absorbs (starting + idle + newly planned launches) so Colab launches strictly for
+    // unserved overflow demand.
+    if let Some(colab_cfg) = cfg.colab.as_ref() {
+        let mut local_covered: HashMap<(String, String), u32> = HashMap::new();
+        for (idx, pool) in cfg.pools.iter().enumerate() {
+            if pool.kind.is_local() {
+                let st = &p.pools[idx];
+                let absorbed = st.starting.saturating_add(st.idle).saturating_add(st.launch);
+                let key = (pool.repo.clone(), pool.label.to_ascii_lowercase());
+                *local_covered.entry(key).or_default() += absorbed;
+            }
+        }
+
+        let mut colab_needs: Vec<Need> = Vec::new();
+        for (idx, pool) in cfg.pools.iter().enumerate() {
+            if pool.kind != Kind::Colab {
+                continue;
+            }
+            if runners_of(&pool.repo).is_none() {
+                continue;
+            }
+            let Some(queued) = p.pools[idx].queued else {
+                continue;
+            };
+            let key = (pool.repo.clone(), pool.label.to_ascii_lowercase());
+            let absorbed = local_covered.get(&key).copied().unwrap_or(0);
+            let overflow_queued = queued.saturating_sub(absorbed);
+            let st = &mut p.pools[idx];
+            if overflow_queued > 0 || st.busy > 0 {
+                mem.last_demand.insert(pool.name.clone(), now);
+            }
+            let want = overflow_queued; // min_idle is always 0 for Colab
+            let supply = st.starting + st.idle;
+            if want > supply {
+                if let Some(&(n, until)) = mem.failures.get(&pool.name).filter(|f| f.1 > now) {
+                    p.notes.push(format!("pool {}: {n} failed launches; waiting {} s", pool.name, until - now));
+                } else {
+                    let live = pool_workers[idx].len() as u32;
+                    colab_needs.push(Need {
+                        pool,
+                        status: idx,
+                        wanted: want - supply,
+                        room: pool.max.saturating_sub(live + st.others_of_kind),
+                        live,
+                        granted: 0,
+                    });
+                }
+            } else if supply > want && st.idle > 0 {
+                let quiet = now.saturating_sub(mem.last_demand[&pool.name]);
+                if quiet >= t.scale_in_idle_s {
+                    let excess = (supply - want).min(st.idle) as usize;
+                    let mut idle: Vec<&&Worker> =
+                        pool_workers[idx].iter().filter(|w| w.phase == Phase::Idle).collect();
+                    idle.sort_by_key(|w| std::cmp::Reverse(w.age)); // oldest first
+                    for w in idle.into_iter().take(excess) {
+                        let (repo, r) = w.runner.expect("idle workers have a runner");
+                        p.actions.push(Action::Retire {
+                            name: w.unit.name.clone(),
+                            repo: repo.to_string(),
+                            runner_id: r.id,
+                        });
+                    }
+                    st.retire = excess as u32;
+                }
+            }
+        }
+
+        let mut launched_colab_pools: HashSet<&str> = HashSet::new();
+        match obs.colab.as_ref() {
+            None => {
+                for n in &colab_needs {
+                    p.notes.push(format!("pool {}: Colab telemetry unavailable; deferring provisioning", n.pool.name));
+                }
+            }
+            Some(snap) => {
+                if snap.balance < colab_cfg.min_compute_units {
+                    for n in &colab_needs {
+                        p.notes.push(format!(
+                            "pool {}: Colab balance {:.2} below min_compute_units {:.2}; deferring provisioning",
+                            n.pool.name, snap.balance, colab_cfg.min_compute_units
+                        ));
+                    }
+                } else {
+                    // Warm free slots on non-expired owned runtimes, keyed by pool name.
+                    let mut warm_free_slots: HashMap<&str, u32> = HashMap::new();
+                    for rt in &snap.owned_runtimes {
+                        if now.saturating_sub(rt.created_at) < colab_cfg.max_runtime_s {
+                            let free = rt.max_workers.saturating_sub(rt.live_workers);
+                            *warm_free_slots.entry(rt.pool.as_str()).or_default() += free;
+                        }
+                    }
+                    let mut runtimes_used = snap.owned_runtimes.len() as u32;
+                    let throttled_until = mem.colab_throttled_until.filter(|&u| u > now);
+
+                    while let Some(n) = colab_needs
+                        .iter_mut()
+                        .filter(|n| n.granted < n.wanted.min(n.room))
+                        .filter(|n| {
+                            warm_free_slots.get(n.pool.name.as_str()).copied().unwrap_or(0) > 0
+                                || (throttled_until.is_none() && runtimes_used < colab_cfg.max_runtimes)
+                        })
+                        .min_by_key(|n| (n.live + n.granted, mem.last_launch.get(&n.pool.name).copied().unwrap_or(0)))
+                    {
+                        let pool = n.pool;
+                        let free = warm_free_slots.entry(pool.name.as_str()).or_default();
+                        if *free > 0 {
+                            *free -= 1;
+                        } else {
+                            runtimes_used += 1;
+                            *free += pool.colab_workers_per_runtime().saturating_sub(1);
+                        }
+                        let name = WorkerName::new(Kind::Colab, &cfg.instance, &pool.name, &new_id());
+                        p.actions.push(Action::Launch { pool: pool.name.clone(), kind: Kind::Colab, name });
+                        n.granted += 1;
+                        p.pools[n.status].launch = n.granted;
+                        launched_colab_pools.insert(pool.name.as_str());
+                    }
+
+                    for n in &colab_needs {
+                        if n.granted > 0 {
+                            mem.last_launch.insert(n.pool.name.clone(), now);
+                        }
+                        if n.granted == n.wanted {
+                            continue;
+                        }
+                        let note = if let Some(until) = throttled_until {
+                            format!(
+                                "pool {}: {} more wanted, {} fit (Colab allocation circuit breaker active for {} s)",
+                                n.pool.name,
+                                n.wanted,
+                                n.granted,
+                                until - now
+                            )
+                        } else if n.granted < n.room && runtimes_used >= colab_cfg.max_runtimes {
+                            format!(
+                                "pool {}: {} more wanted, {} fit (Colab max_runtimes {}/{} reached)",
+                                n.pool.name, n.wanted, n.granted, runtimes_used, colab_cfg.max_runtimes
+                            )
+                        } else {
+                            format!(
+                                "pool {}: {} more wanted, {} fit (pool max {}, {} running, {} not ours)",
+                                n.pool.name,
+                                n.wanted,
+                                n.granted,
+                                n.pool.max,
+                                n.live,
+                                p.pools[n.status].others_of_kind
+                            )
+                        };
+                        p.notes.push(note);
+                    }
+                }
+
+                // Drain owned Colab runtimes with zero live workers once idle past idle_drain_s
+                // or expired past max_runtime_s (never interrupting active workers).
+                for rt in &snap.owned_runtimes {
+                    if rt.live_workers > 0 {
+                        continue;
+                    }
+                    let expired = now.saturating_sub(rt.created_at) >= colab_cfg.max_runtime_s;
+                    let idle_ready = now.saturating_sub(rt.last_active_at) >= colab_cfg.idle_drain_s
+                        && !launched_colab_pools.contains(rt.pool.as_str());
+                    if expired || idle_ready {
+                        p.actions.push(Action::DrainColabRuntime { endpoint: rt.endpoint.clone() });
+                    }
+                }
+            }
+        }
     }
     p
 }

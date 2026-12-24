@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use tracing::{info, warn};
 
-use crate::backend::Backend;
+use crate::backend::{Backend, LaunchError};
 use crate::config::Config;
 use crate::forge::{Deleted, Forge, ForgeError};
 use crate::reconcile::{Action, Memory, Observation, Plan, RepoState, plan};
@@ -92,7 +92,22 @@ impl<F: Forge, B: Backend, C: Clock> Controller<F, B, C> {
                 None
             }
         };
-        Observation { now: self.clock.now(), units, repos, vm_memory }
+        let now = self.clock.now();
+        let colab = if self.cfg.colab.is_some() {
+            match units.as_deref() {
+                Some(live_units) => match self.backend.colab_snapshot(live_units, now).await {
+                    Ok(snap) => snap,
+                    Err(e) => {
+                        warn!(error = %e, "Colab telemetry unavailable; Colab overflow deferred");
+                        None
+                    }
+                },
+                None => None,
+            }
+        } else {
+            None
+        };
+        Observation { now, units, repos, vm_memory, colab }
     }
 
     fn forge(&self, repo: &str) -> &F {
@@ -113,8 +128,18 @@ impl<F: Forge, B: Backend, C: Clock> Controller<F, B, C> {
         }
         let mut outcomes = Vec::new();
         if !self.dry_run {
+            let mut colab_throttled_this_pass = false;
             for a in &plan.actions {
-                let o = self.apply(a).await;
+                let o = if colab_throttled_this_pass
+                    && matches!(a, Action::Launch { kind: crate::model::Kind::Colab, .. })
+                {
+                    Outcome::Skipped("Colab allocation circuit breaker tripped earlier in pass".into())
+                } else {
+                    self.apply(a).await
+                };
+                if matches!(&o, Outcome::Failed(w) if w.starts_with("launch throttled")) {
+                    colab_throttled_this_pass = true;
+                }
                 match &o {
                     Outcome::Done => info!(action = ?a, "done"),
                     Outcome::Skipped(why) => info!(action = ?a, why = %why, "skipped"),
@@ -171,7 +196,11 @@ impl<F: Forge, B: Backend, C: Clock> Controller<F, B, C> {
                 Err(ForgeError::Busy) => Outcome::Skipped("runner took a job; kept".into()),
                 Err(e) => Outcome::Failed(e.to_string()),
             },
-            Action::Launch { pool, kind, name } => {
+            Action::DrainColabRuntime { endpoint } => match self.backend.drain_colab_runtime(endpoint).await {
+                Ok(()) => Outcome::Done,
+                Err(e) => Outcome::Failed(format!("drain colab runtime {endpoint}: {e}")),
+            },
+            Action::Launch { pool, name, .. } => {
                 let now = self.clock.now();
                 let resources = self.cfg.pool(pool).expect("planned pool exists").clone();
                 let registration_labels = self.cfg.registration_labels(&resources);
@@ -182,16 +211,22 @@ impl<F: Forge, B: Backend, C: Clock> Controller<F, B, C> {
                         return Outcome::Failed(format!("register: {e}"));
                     }
                 };
-                let launched = self
-                    .backend
-                    .launch(*kind, name, &jit.encoded, &resources.repo, resources.cpus, resources.memory_mib)
-                    .await;
+                let launched = self.backend.launch(&resources, name, &jit.encoded, now).await;
                 match launched {
                     Ok(()) => {
                         self.memory.launch_succeeded(pool);
                         Outcome::Done
                     }
-                    Err(e) => {
+                    Err(LaunchError::Throttled { status, detail }) => {
+                        if let Some(cc) = &self.cfg.colab {
+                            self.memory.colab_throttled(now, cc.throttle_cooldown_s);
+                        } else {
+                            self.memory.launch_failed(pool, now);
+                        }
+                        let _ = self.forge(&resources.repo).delete_runner(jit.runner_id).await;
+                        Outcome::Failed(format!("launch throttled (HTTP {status}): {detail}"))
+                    }
+                    Err(LaunchError::Other(e)) => {
                         self.memory.launch_failed(pool, now);
                         // Not left registered; if this fails too, the orphan rule deletes it.
                         let _ = self.forge(&resources.repo).delete_runner(jit.runner_id).await;

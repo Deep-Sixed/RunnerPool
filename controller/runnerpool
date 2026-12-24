@@ -13,7 +13,8 @@
 #   runnerpool spawn-vm N [LABEL]  start N single-use microVM workers (label LABEL_VM by default)
 #   runnerpool stop NAME        stop one worker (rp-w-* or rp-v-*) and delete its registration
 #   runnerpool stop-vms         stop ALL microVM workers and delete their registrations
-#   runnerpool launch container|vm NAME   used by runnerpoold: start one worker for its JIT file
+#   runnerpool launch container|vm|colab NAME CPUS MEMORY_MIB [REPO]
+#                               used by runnerpoold: start one worker for its JIT file
 #   runnerpool stop-local NAME  stop one worker's unit, leaving its registration (runnerpoold)
 #   runnerpool selftest         one unregistered container: isolation checks (no token)
 #   runnerpool sample TAG | sample-stop TAG
@@ -137,6 +138,16 @@ start_vm() {
     /usr/local/sbin/runnerpool-fc-runner jit "$cpus" "$guest_mib" "$VM_SCRATCH"
 }
 
+# start_colab NAME: the Colab worker supervisor unit; the JIT config and proxy lease are in
+# /run/runnerpool/NAME.jit and /run/runnerpool/NAME.colab (both root-owned 0600, shredded by the helper).
+start_colab() {
+  local name=$1 helper=${RP_COLAB_HELPER:-/usr/local/sbin/runnerpool-colab-worker}
+  [ -x "$helper" ] || { echo "colab helper missing or not executable: $helper" >&2; return 2; }
+  systemd-run --quiet --unit="$name" --slice=runnerpool.slice -p TimeoutStopSec=60 -p KillMode=mixed \
+    --setenv=RP_JIT_FILE="/run/runnerpool/$name.jit" --setenv=RP_COLAB_FILE="/run/runnerpool/$name.colab" \
+    "$helper"
+}
+
 spawn_one() {
   local name="rp-w-$(date +%H%M%S)-$RANDOM" t0; t0=$(date +%s.%N)
   SPAWNED=$name
@@ -200,18 +211,23 @@ case "${1:-}" in
       for _ in $(seq "$n"); do spawn_vm_one "$label"; done
     }
     with_spawn_lock do_spawn_vm ;;
-  launch) # launch container|vm NAME CPUS MEMORY_MIB [REPO] — start one configured worker.
+  launch) # launch container|vm|colab NAME CPUS MEMORY_MIB [REPO] — start one configured worker.
     # The caller (root) wrote the JIT config to /run/runnerpool/NAME.jit (0600); it is consumed
     # here. No cap check: runnerpoold owns capacity and registrations. REPO is where it
     # registered the runner (default: the config's); only the online check below uses it.
-    kind=${2:?container or vm}; name=${3:?worker name}; cpus=${4:?CPU commitment}; memory_mib=${5:?memory commitment MiB}; repo=${6:-$REPO}
+    kind=${2:?container, vm or colab}; name=${3:?worker name}; cpus=${4:?CPU commitment}; memory_mib=${5:?memory commitment MiB}; repo=${6:-$REPO}
     [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "launch: repo must be owner/name" >&2; exit 2; }
-    [[ "$cpus" =~ ^[1-9][0-9]*$ && "$memory_mib" =~ ^[1-9][0-9]*$ ]] || { echo "launch: CPU and memory commitments must be positive integers" >&2; exit 2; }
-    case "$kind:$name" in
-      container:rp-w-*|vm:rp-v-*) ;;
-      *) echo "launch: $kind worker names start with rp-w- (container) or rp-v- (vm)" >&2; exit 1 ;;
+    case "$kind" in
+      colab)
+        [[ "$cpus" = 0 && "$memory_mib" = 0 ]] || { echo "launch: colab workers take 0 host CPU and memory" >&2; exit 2; } ;;
+      *)
+        [[ "$cpus" =~ ^[1-9][0-9]*$ && "$memory_mib" =~ ^[1-9][0-9]*$ ]] || { echo "launch: CPU and memory commitments must be positive integers" >&2; exit 2; } ;;
     esac
-    [[ "$name" =~ ^rp-[wv]-[a-z][a-z0-9]{0,11}-[a-z][a-z0-9]{0,7}-[a-z0-9]{8}$ ]] ||
+    case "$kind:$name" in
+      container:rp-w-*|vm:rp-v-*|colab:rp-c-*) ;;
+      *) echo "launch: $kind worker names start with rp-w- (container), rp-v- (vm) or rp-c- (colab)" >&2; exit 1 ;;
+    esac
+    [[ "$name" =~ ^rp-[wvc]-[a-z][a-z0-9]{0,11}-[a-z][a-z0-9]{0,7}-[a-z0-9]{8}$ ]] ||
       { echo "launch: $name is not a runnerpoold worker name" >&2; exit 1; }
     f=/run/runnerpool/$name.jit
     [ -f "$f" ] && [ ! -L "$f" ] && [ "$(stat -c %u:%a "$f")" = 0:600 ] ||
@@ -222,12 +238,16 @@ case "${1:-}" in
       container) systemctl start user@$UID_.service runnerpool-egress.service
                  jit=$(cat "$f"); shred -u "$f"; start_container "$name" "$jit" "$cpus" "$memory_mib" || exit 1; unset jit ;;
       vm)        start_vm "$name" "$cpus" "$memory_mib" || { shred -u "$f" 2>/dev/null; exit 1; } ;;  # the VM launcher shreds it
+      colab)     cf=/run/runnerpool/$name.colab
+                 [ -f "$cf" ] && [ ! -L "$cf" ] && [ "$(stat -c %u:%a "$cf")" = 0:600 ] ||
+                   { echo "launch: $cf missing, or not a root-owned 0600 file" >&2; shred -u "$f" 2>/dev/null; exit 1; }
+                 start_colab "$name" || { shred -u "$f" "$cf" 2>/dev/null; exit 1; } ;;
     esac
     ev "launched $kind $name repo=$repo (runnerpoold)"
     systemd-run --quiet --unit="rp-await-$name" --collect /usr/local/sbin/runnerpool _await "$name" "$t0" "$repo"
     echo "started $name" ;;
   stop-local) # stop-local NAME — stop one worker's unit; its registration is left to the caller
-    name=${2:?worker name}; case "$name" in rp-w-*|rp-v-*) ;; *) echo "not a RunnerPool worker" >&2; exit 1;; esac
+    name=${2:?worker name}; case "$name" in rp-w-*|rp-v-*|rp-c-*) ;; *) echo "not a RunnerPool worker" >&2; exit 1;; esac
     case "$name" in rp-w-*) asu podman stop -t 20 "$name" >/dev/null 2>&1 || true;; esac
     t0=$(date +%s.%N); systemctl stop "$name.service" 2>/dev/null || true; systemctl reset-failed "$name.service" 2>/dev/null || true
     ev "stopped $name stop_s=$(echo "$(date +%s.%N) - $t0" | bc)" ;;

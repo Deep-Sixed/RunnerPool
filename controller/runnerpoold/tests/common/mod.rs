@@ -13,11 +13,12 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use runnerpoold::backend::{Backend, VmMemorySnapshot};
-use runnerpoold::config::Config;
+use runnerpoold::backend::{Backend, LaunchError, VmMemorySnapshot};
+use runnerpoold::colab::{ColabSnapshot, OwnedRuntimeInfo};
+use runnerpoold::config::{Config, Pool};
 use runnerpoold::controller::{Clock, Controller};
 use runnerpoold::forge::GitHub;
-use runnerpoold::model::{GhRunner, Kind, Secret, Unit, UnitState, WorkerName};
+use runnerpoold::model::{ColabShape, GhRunner, Kind, Secret, Unit, UnitState, WorkerName};
 use serde_json::{Value, json};
 
 pub const T0: u64 = 1_766_000_000;
@@ -248,6 +249,17 @@ impl FakeGitHub {
 // ---------------------------------------------------------------------------------------
 // Simulated worker host
 
+#[derive(Debug, Clone)]
+pub struct SimColabRuntime {
+    pub endpoint: String,
+    pub pool: String,
+    pub shape: ColabShape,
+    pub created_at: u64,
+    pub last_active_at: u64,
+    pub max_workers: u32,
+    pub workers: Vec<String>,
+}
+
 #[derive(Debug, Default)]
 pub struct HostState {
     pub units: Vec<Unit>,
@@ -259,6 +271,16 @@ pub struct HostState {
     pub launch_repos: HashMap<String, String>,
     pub stops: Vec<String>,
     pub vm_memory: Option<VmMemorySnapshot>,
+    // Simulated Colab state
+    pub colab_balance: f64,
+    pub colab_fail_snapshot: bool,
+    pub colab_throttle_assign: Option<u16>,
+    pub colab_max_runtime_s: u64,
+    pub colab_runtimes: Vec<SimColabRuntime>,
+    pub colab_foreign_endpoints: Vec<String>,
+    pub colab_assign_calls: usize,
+    pub colab_drains: Vec<String>,
+    pub colab_next_ep: u64,
 }
 
 #[derive(Clone)]
@@ -271,6 +293,8 @@ impl SimHost {
     pub fn new(clock: ManualClock) -> Self {
         let state = HostState {
             vm_memory: Some(VmMemorySnapshot { linux_available_bytes: 32 * 1024 * 1024 * 1024, ..Default::default() }),
+            colab_balance: 390.0,
+            colab_max_runtime_s: 28_800,
             ..HostState::default()
         };
         SimHost { state: Arc::new(Mutex::new(state)), clock }
@@ -300,22 +324,59 @@ impl Backend for SimHost {
         }
         Ok(s.units.clone())
     }
-    async fn launch(
-        &self,
-        kind: Kind,
-        name: &WorkerName,
-        jit: &Secret,
-        repo: &str,
-        _cpus: u32,
-        _memory_mib: u64,
-    ) -> Result<()> {
-        let now = self.clock.now();
+    async fn launch(&self, pool: &Pool, name: &WorkerName, jit: &Secret, now: u64) -> Result<(), LaunchError> {
         let mut s = self.st();
-        assert_eq!(kind, name.kind);
+        assert_eq!(pool.kind, name.kind);
         if s.fail_launch {
-            bail!("launcher: simulated failure");
+            return Err(LaunchError::Other(anyhow::anyhow!("launcher: simulated failure")));
         }
-        s.launch_repos.insert(name.full.clone(), repo.to_string());
+        if pool.kind == Kind::Colab {
+            let shape = pool.colab_shape();
+            let max_workers = pool.colab_workers_per_runtime();
+            let max_runtime_s = s.colab_max_runtime_s;
+            let live_names: std::collections::HashSet<String> = s
+                .units
+                .iter()
+                .filter(|u| u.state != UnitState::Failed)
+                .map(|u| u.name.full.clone())
+                .collect();
+            for rt in &mut s.colab_runtimes {
+                rt.workers.retain(|w| live_names.contains(w));
+            }
+            let warm_idx = s
+                .colab_runtimes
+                .iter()
+                .enumerate()
+                .filter(|(_, rt)| {
+                    rt.pool == pool.name
+                        && rt.shape == shape
+                        && now.saturating_sub(rt.created_at) < max_runtime_s
+                        && (rt.workers.len() as u32) < rt.max_workers
+                })
+                .max_by_key(|(_, rt)| (rt.workers.len(), std::cmp::Reverse(rt.created_at)))
+                .map(|(i, _)| i);
+            if let Some(idx) = warm_idx {
+                s.colab_runtimes[idx].workers.push(name.full.clone());
+                s.colab_runtimes[idx].last_active_at = now;
+            } else {
+                s.colab_assign_calls += 1;
+                if let Some(status) = s.colab_throttle_assign {
+                    return Err(LaunchError::Throttled { status, detail: "simulated throttle".into() });
+                }
+                s.colab_next_ep += 1;
+                let ep = format!("m-s-sim{}", s.colab_next_ep);
+                s.colab_runtimes.push(SimColabRuntime {
+                    endpoint: ep,
+                    pool: pool.name.clone(),
+                    shape,
+                    created_at: now,
+                    last_active_at: now,
+                    max_workers,
+                    workers: vec![name.full.clone()],
+                });
+            }
+        }
+        s.launch_repos.insert(name.full.clone(), pool.repo.clone());
         s.secrets.insert(name.full.clone(), jit.expose().to_string());
         s.units.push(Unit { name: name.clone(), state: UnitState::Running, since: Some(now) });
         Ok(())
@@ -324,6 +385,9 @@ impl Backend for SimHost {
         let mut s = self.st();
         s.stops.push(name.full.clone());
         s.units.retain(|u| u.name != *name);
+        for rt in &mut s.colab_runtimes {
+            rt.workers.retain(|w| w != &name.full);
+        }
         Ok(())
     }
     async fn reset_failed(&self, name: &WorkerName) -> Result<()> {
@@ -332,6 +396,64 @@ impl Backend for SimHost {
     }
     async fn vm_memory_snapshot(&self) -> Result<Option<VmMemorySnapshot>> {
         Ok(self.st().vm_memory.clone())
+    }
+    async fn colab_snapshot(&self, live_units: &[Unit], now: u64) -> Result<Option<ColabSnapshot>> {
+        let mut s = self.st();
+        if s.colab_fail_snapshot {
+            bail!("colab: simulated telemetry failure");
+        }
+        let live_names: std::collections::HashSet<&str> = live_units
+            .iter()
+            .filter(|u| u.state != UnitState::Failed)
+            .map(|u| u.name.full.as_str())
+            .collect();
+        for rt in &mut s.colab_runtimes {
+            rt.workers.retain(|w| live_names.contains(w.as_str()));
+            if !rt.workers.is_empty() {
+                rt.last_active_at = now;
+            }
+        }
+        let owned_runtimes: Vec<OwnedRuntimeInfo> = s
+            .colab_runtimes
+            .iter()
+            .map(|rt| OwnedRuntimeInfo {
+                endpoint: rt.endpoint.clone(),
+                pool: rt.pool.clone(),
+                shape: rt.shape,
+                created_at: rt.created_at,
+                last_active_at: rt.last_active_at,
+                live_workers: rt.workers.len() as u32,
+                max_workers: rt.max_workers,
+            })
+            .collect();
+        let foreign = s.colab_foreign_endpoints.len() as u32;
+        let total = owned_runtimes.len() as u32 + foreign;
+        Ok(Some(ColabSnapshot {
+            balance: s.colab_balance,
+            consumption_rate_hourly: 0.08 * owned_runtimes.len() as f64,
+            total_remote_assignments: total,
+            foreign_assignments: foreign,
+            owned_runtimes,
+        }))
+    }
+    async fn drain_colab_runtime(&self, endpoint: &str) -> Result<()> {
+        let mut s = self.st();
+        let Some(pos) = s.colab_runtimes.iter().position(|r| r.endpoint == endpoint) else {
+            bail!("refusing to drain unowned endpoint {endpoint}");
+        };
+        let live_names: std::collections::HashSet<String> = s
+            .units
+            .iter()
+            .filter(|u| u.state != UnitState::Failed)
+            .map(|u| u.name.full.clone())
+            .collect();
+        s.colab_runtimes[pos].workers.retain(|w| live_names.contains(w));
+        if !s.colab_runtimes[pos].workers.is_empty() {
+            bail!("refusing to drain busy runtime {endpoint}");
+        }
+        s.colab_runtimes.remove(pos);
+        s.colab_drains.push(endpoint.to_string());
+        Ok(())
     }
 }
 
@@ -410,6 +532,10 @@ impl World {
 
     /// Names of our workers on the host.
     pub fn ours(&self) -> Vec<String> {
-        self.host.names().into_iter().filter(|n| n.starts_with("rp-w-p70a-") || n.starts_with("rp-v-p70a-")).collect()
+        self.host
+            .names()
+            .into_iter()
+            .filter(|n| n.starts_with("rp-w-p70a-") || n.starts_with("rp-v-p70a-") || n.starts_with("rp-c-p70a-"))
+            .collect()
     }
 }

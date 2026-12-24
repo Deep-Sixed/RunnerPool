@@ -1,12 +1,12 @@
 //! Controller configuration, read from a TOML file (see `runnerpoold.toml.example`).
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
-use crate::model::Kind;
+use crate::model::{ColabShape, Kind};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -39,8 +39,51 @@ pub struct Config {
     pub budget: Budget,
     #[serde(default)]
     pub timeouts: Timeouts,
+    /// Optional Google Colab CPU overflow backend settings. Required when any pool uses `kind = "colab"`.
+    #[serde(default)]
+    pub colab: Option<ColabConfig>,
     #[serde(rename = "pool")]
     pub pools: Vec<Pool>,
+}
+
+/// Optional Google Colab CPU overflow backend configuration.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColabConfig {
+    /// Root-owned 0400/0600 Google OAuth2 `authorized_user` JSON file (stays on host; never enters VMs).
+    #[serde(default = "default_colab_credentials_file")]
+    pub credentials_file: PathBuf,
+    /// Strictly positive CCU balance floor: below this, new Colab provisioning fails closed so
+    /// the account never exhausts paid compute units and reverts to free-tier restrictions.
+    #[serde(default = "default_colab_min_compute_units")]
+    pub min_compute_units: f64,
+    /// Safety ceiling on concurrent Colab runtimes owned by this controller (never a target).
+    #[serde(default = "default_colab_max_runtimes")]
+    pub max_runtimes: u32,
+    /// Unassign an owned Colab runtime after this many seconds with zero live workers.
+    #[serde(default = "default_colab_idle_drain_s")]
+    pub idle_drain_s: u64,
+    /// Stop placing new workers onto a runtime past this age and drain it once its active jobs finish.
+    #[serde(default = "default_colab_max_runtime_s")]
+    pub max_runtime_s: u64,
+    /// Circuit-breaker pause (seconds) on allocation refusal (HTTP 503/412). Assigns use zero retries.
+    #[serde(default = "default_colab_throttle_cooldown_s")]
+    pub throttle_cooldown_s: u64,
+    /// Durable 0600 JSON mapping owned Colab endpoints <-> workers (personal browser sessions are untouched).
+    #[serde(default = "default_colab_state_file")]
+    pub state_file: PathBuf,
+    /// Colab Tunnel API origin (overridden in tests).
+    #[serde(default = "default_colab_domain")]
+    pub domain: String,
+    /// Google OAuth2 token endpoint (overridden in tests).
+    #[serde(default = "default_colab_token_url")]
+    pub token_url: String,
+    /// Executable invoked inside each `rp-c-*` systemd supervisor unit.
+    #[serde(default = "default_colab_worker_helper")]
+    pub worker_helper: PathBuf,
+    /// GitHub Actions runner version unpacked once into `/opt/runner-template` on each runtime.
+    #[serde(default = "default_colab_runner_version")]
+    pub runner_version: String,
 }
 
 /// Host-wide resource budget shared by every pool, and by workers this controller does not
@@ -104,12 +147,31 @@ pub struct Pool {
     /// Most workers of this pool at once, counting workers of its kind that belong to no
     /// configured pool. Workers of other pools count only against the budget.
     pub max: u32,
-    /// Idle workers kept ready with no queued job.
+    /// Idle workers kept ready with no queued job. Must be 0 for `kind = "colab"`.
     #[serde(default)]
     pub min_idle: u32,
-    /// What one worker reserves from the budget.
+    /// What one local worker reserves from the host budget (`0` for `kind = "colab"`).
+    #[serde(default)]
     pub cpus: u32,
+    #[serde(default)]
     pub memory_mib: u64,
+    /// Colab CPU runtime shape (`standard` or `highmem`). Only valid for `kind = "colab"`.
+    #[serde(default)]
+    pub shape: Option<ColabShape>,
+    /// Maximum disposable UID-isolated workers packed onto one Colab runtime.
+    /// Defaults to 2 for `standard` and 4 for `highmem`. Only valid for `kind = "colab"`.
+    #[serde(default)]
+    pub workers_per_runtime: Option<u32>,
+}
+
+impl Pool {
+    pub fn colab_shape(&self) -> ColabShape {
+        self.shape.unwrap_or_default()
+    }
+
+    pub fn colab_workers_per_runtime(&self) -> u32 {
+        self.workers_per_runtime.unwrap_or_else(|| self.colab_shape().default_workers_per_runtime())
+    }
 }
 
 fn default_token_file() -> PathBuf {
@@ -135,6 +197,39 @@ fn default_scale_in() -> u64 {
 }
 fn default_memory_reserve() -> u64 {
     4096
+}
+fn default_colab_credentials_file() -> PathBuf {
+    "/etc/runnerpool/colab-adc.json".into()
+}
+fn default_colab_min_compute_units() -> f64 {
+    50.0
+}
+fn default_colab_max_runtimes() -> u32 {
+    4
+}
+fn default_colab_idle_drain_s() -> u64 {
+    180
+}
+fn default_colab_max_runtime_s() -> u64 {
+    28_800
+}
+fn default_colab_throttle_cooldown_s() -> u64 {
+    1800
+}
+fn default_colab_state_file() -> PathBuf {
+    "/run/runnerpool/colab-runtimes.json".into()
+}
+fn default_colab_domain() -> String {
+    "https://colab.research.google.com".into()
+}
+fn default_colab_token_url() -> String {
+    "https://oauth2.googleapis.com/token".into()
+}
+fn default_colab_worker_helper() -> PathBuf {
+    "/usr/local/sbin/runnerpool-colab-worker".into()
+}
+fn default_colab_runner_version() -> String {
+    "2.339.1".into()
 }
 
 fn short_name(s: &str, max_tail: usize) -> bool {
@@ -214,8 +309,30 @@ impl Config {
         if t.force_max_job && t.max_job_s.is_none() {
             bail!("force_max_job requires max_job_s");
         }
+        if let Some(c) = &self.colab {
+            if !c.min_compute_units.is_finite() || c.min_compute_units <= 0.0 {
+                bail!("colab.min_compute_units must be a finite number > 0 (paid balance floor)");
+            }
+            if c.max_runtimes == 0 {
+                bail!("colab.max_runtimes must be >= 1");
+            }
+            if c.max_runtime_s < 60 {
+                bail!("colab.max_runtime_s must be at least 60 seconds");
+            }
+            if c.throttle_cooldown_s < 30 {
+                bail!("colab.throttle_cooldown_s must be at least 30 seconds");
+            }
+            if c.runner_version.is_empty()
+                || !c.runner_version.chars().all(|ch| ch.is_ascii_digit() || ch == '.')
+            {
+                bail!("colab.runner_version {:?} must be a numeric version like 2.339.1", c.runner_version);
+            }
+        }
         let mut names = HashSet::new();
-        let mut labels = HashSet::new();
+        // Within one repository, a routing label may belong to at most one local pool
+        // (container/vm) and at most one Colab overflow pool with matching capability labels.
+        let mut local_labels: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
+        let mut colab_labels: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
         for p in &self.pools {
             if !short_name(&p.name, 7) {
                 bail!("pool name {:?}: a lower-case letter, then up to 7 of [a-z0-9]", p.name);
@@ -226,10 +343,7 @@ impl Config {
             if p.label.is_empty() || p.label.contains(',') || p.label.contains(char::is_whitespace) {
                 bail!("pool {}: label {:?} must be one non-empty label", p.name, p.label);
             }
-            if !labels.insert((p.repo.clone(), p.label.to_ascii_lowercase())) {
-                bail!("pool {}: label {:?} is used by another pool of {}", p.name, p.label, p.repo);
-            }
-            let mut capabilities = HashSet::new();
+            let mut capabilities = BTreeSet::new();
             for label in std::iter::once(&p.label).chain(p.capabilities.iter()) {
                 if label.is_empty() || label.contains(',') || label.contains(char::is_whitespace) {
                     bail!("pool {}: invalid capability label {label:?}", p.name);
@@ -238,17 +352,64 @@ impl Config {
                     bail!("pool {}: duplicate capability label {label:?}", p.name);
                 }
             }
+            let key = (p.repo.clone(), p.label.to_ascii_lowercase());
+            if p.kind == Kind::Colab {
+                if self.colab.is_none() {
+                    bail!("pool {}: kind = \"colab\" requires a [colab] configuration section", p.name);
+                }
+                if colab_labels.insert(key.clone(), capabilities.clone()).is_some() {
+                    bail!("pool {}: label {:?} is already used by another colab pool of {}", p.name, p.label, p.repo);
+                }
+                if let Some(local_caps) = local_labels.get(&key) {
+                    if *local_caps != capabilities {
+                        bail!(
+                            "pool {}: colab overflow pool sharing label {:?} with a local pool of {} must declare identical capabilities",
+                            p.name,
+                            p.label,
+                            p.repo
+                        );
+                    }
+                }
+                if p.min_idle != 0 {
+                    bail!("pool {}: min_idle must be 0 for kind = \"colab\" (no idle CCU burn)", p.name);
+                }
+                if p.cpus != 0 || p.memory_mib != 0 {
+                    bail!("pool {}: cpus and memory_mib must be 0/omitted for kind = \"colab\"", p.name);
+                }
+                if let Some(w) = p.workers_per_runtime {
+                    if w == 0 || w > 16 {
+                        bail!("pool {}: workers_per_runtime must be between 1 and 16", p.name);
+                    }
+                }
+            } else {
+                if local_labels.insert(key.clone(), capabilities.clone()).is_some() {
+                    bail!("pool {}: label {:?} is used by another local pool of {}", p.name, p.label, p.repo);
+                }
+                if let Some(colab_caps) = colab_labels.get(&key) {
+                    if *colab_caps != capabilities {
+                        bail!(
+                            "pool {}: local pool sharing label {:?} with a colab overflow pool of {} must declare identical capabilities",
+                            p.name,
+                            p.label,
+                            p.repo
+                        );
+                    }
+                }
+                if p.shape.is_some() || p.workers_per_runtime.is_some() {
+                    bail!("pool {}: shape and workers_per_runtime are only valid for kind = \"colab\"", p.name);
+                }
+                if p.cpus == 0 || p.memory_mib == 0 {
+                    bail!("pool {}: cpus and memory_mib must be > 0", p.name);
+                }
+                if p.kind == Kind::Vm && p.memory_mib <= 128 {
+                    bail!("pool {}: VM memory_mib must exceed the 128 MiB VMM reserve", p.name);
+                }
+                if p.cpus > self.budget.cpus || p.memory_mib > self.budget.memory_mib {
+                    bail!("pool {}: one worker does not fit in the budget", p.name);
+                }
+            }
             if p.max == 0 || p.min_idle > p.max {
                 bail!("pool {}: need max > 0 and min_idle <= max", p.name);
-            }
-            if p.cpus == 0 || p.memory_mib == 0 {
-                bail!("pool {}: cpus and memory_mib must be > 0", p.name);
-            }
-            if p.kind == Kind::Vm && p.memory_mib <= 128 {
-                bail!("pool {}: VM memory_mib must exceed the 128 MiB VMM reserve", p.name);
-            }
-            if p.cpus > self.budget.cpus || p.memory_mib > self.budget.memory_mib {
-                bail!("pool {}: one worker does not fit in the budget", p.name);
             }
         }
         Ok(())
@@ -272,11 +433,15 @@ impl Config {
     }
 
     /// Resource size of a worker of `kind` that this controller does not own: the largest
-    /// pool of that kind, or the largest pool overall if none has that kind.
+    /// pool of that kind, or the largest pool overall if none has that kind. Remote Colab
+    /// workers consume no host CPU/RAM budget.
     pub fn foreign_size(&self, kind: Kind) -> (u32, u64) {
+        if kind == Kind::Colab {
+            return (0, 0);
+        }
         let mut matching: Vec<&Pool> = self.pools.iter().filter(|p| p.kind == kind).collect();
         if matching.is_empty() {
-            matching.extend(self.pools.iter());
+            matching.extend(self.pools.iter().filter(|p| p.kind.is_local()));
         }
         (matching.iter().map(|p| p.cpus).max().unwrap_or(0), matching.iter().map(|p| p.memory_mib).max().unwrap_or(0))
     }
@@ -383,5 +548,43 @@ memory_mib = 5120
         assert!(Config::parse(&OK.replace("repo = \"o/r\"\n", "")).is_err(), "a pool with no repository");
         assert!(Config::parse(&two.replace("o/two", "o/../x")).is_err());
         assert!(Config::parse(&two.replace("o/two", "o/..")).is_err());
+    }
+
+    #[test]
+    fn colab_overflow_config_and_validation() {
+        let with_colab = format!(
+            "{OK}\n[colab]\nmin_compute_units = 50.0\nmax_runtimes = 3\n[[pool]]\nname = \"cb\"\nkind = \"colab\"\nlabel = \"runnerpool-exp\"\ncapabilities = [\"self-hosted\", \"linux\", \"x64\"]\nmax = 8\n"
+        );
+        let c = Config::parse(&with_colab).expect("local + colab overflow may share a label");
+        assert_eq!(c.pools[1].kind, Kind::Colab);
+        assert_eq!(c.pools[1].colab_shape(), ColabShape::Standard);
+        assert_eq!(c.pools[1].colab_workers_per_runtime(), 2);
+        assert_eq!(c.foreign_size(Kind::Colab), (0, 0));
+
+        // High-RAM shape defaults to 4 workers/runtime.
+        let hm = with_colab.replace("max = 8", "max = 8\nshape = \"highmem\"");
+        let c_hm = Config::parse(&hm).unwrap();
+        assert_eq!(c_hm.pools[1].colab_shape(), ColabShape::HighMem);
+        assert_eq!(c_hm.pools[1].colab_workers_per_runtime(), 4);
+
+        // Missing [colab] section rejected.
+        let no_section = format!("{OK}\n[[pool]]\nname = \"cb\"\nkind = \"colab\"\nlabel = \"runnerpool-cb\"\nmax = 2\n");
+        assert!(Config::parse(&no_section).is_err());
+
+        // Mismatched capabilities on shared label rejected.
+        let bad_caps = with_colab.replace("capabilities = [\"self-hosted\", \"linux\", \"x64\"]\nmax = 8", "max = 8");
+        assert!(Config::parse(&bad_caps).is_err());
+
+        // Two colab pools on same label rejected.
+        let dup_cb = format!(
+            "{with_colab}\n[[pool]]\nname = \"cb2\"\nkind = \"colab\"\nlabel = \"runnerpool-exp\"\ncapabilities = [\"self-hosted\", \"linux\", \"x64\"]\nmax = 4\n"
+        );
+        assert!(Config::parse(&dup_cb).is_err());
+
+        // Non-zero min_idle or local budget fields on colab rejected.
+        assert!(Config::parse(&with_colab.replace("max = 8", "max = 8\nmin_idle = 1")).is_err());
+        assert!(Config::parse(&with_colab.replace("max = 8", "max = 8\ncpus = 2")).is_err());
+        assert!(Config::parse(&with_colab.replace("min_compute_units = 50.0", "min_compute_units = 0.0")).is_err());
+        assert!(Config::parse(&with_colab.replace("max_runtimes = 3", "max_runtimes = 0")).is_err());
     }
 }

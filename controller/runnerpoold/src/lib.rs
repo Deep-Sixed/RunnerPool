@@ -2,6 +2,7 @@
 //! directory.
 
 pub mod backend;
+pub mod colab;
 pub mod config;
 pub mod controller;
 pub mod forge;

@@ -1,9 +1,11 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use runnerpoold::backend::Systemd;
+use runnerpoold::colab::{AuthorizedUserCreds, ColabManager};
 use runnerpoold::config::Config;
 use runnerpoold::controller::{Controller, Outcome, SystemClock};
 use runnerpoold::forge::GitHub;
@@ -43,10 +45,18 @@ fn controller(cfg: Config) -> Result<Controller<GitHub, Systemd, SystemClock>> {
     for repo in cfg.repos() {
         forges.insert(repo.to_string(), GitHub::new(&cfg.api_url, repo, Secret::new(token.clone()))?);
     }
+    let colab = match &cfg.colab {
+        Some(cc) => {
+            let creds = AuthorizedUserCreds::load_root_file(&cc.credentials_file)?;
+            Some(Arc::new(ColabManager::new(cfg.instance.clone(), cc.clone(), creds)?))
+        }
+        None => None,
+    };
     let backend = Systemd {
         launcher: cfg.launcher.clone(),
         secret_dir: cfg.secret_dir.clone(),
         windows_memory_telemetry: cfg.windows_memory_telemetry,
+        colab,
     };
     Ok(Controller::new(cfg, forges, backend, SystemClock))
 }
@@ -63,6 +73,9 @@ async fn main() -> Result<()> {
     match cli.cmd {
         Cmd::CheckConfig => {
             let _ = read_root_secret(&cfg.token_file)?;
+            if let Some(cc) = &cfg.colab {
+                let _ = AuthorizedUserCreds::load_root_file(&cc.credentials_file)?;
+            }
             println!(
                 "{} ok: instance {}, {} pool(s), repositories: {}",
                 cli.config.display(),
