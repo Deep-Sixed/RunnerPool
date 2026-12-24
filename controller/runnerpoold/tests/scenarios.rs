@@ -120,8 +120,8 @@ memory_mib = 4224
     let p = c.tick().await;
     assert_eq!(launches(&p), 2);
     let ct = w.ours().iter().filter(|n| n.starts_with("rp-w-")).count();
-    assert_eq!(ct, 2, "pools are filled in config order");
-    assert!(p.plan.notes.iter().any(|n| n.starts_with("pool vm: 2 more wanted, 0 fit")), "{:?}", p.plan.notes);
+    assert_eq!(ct, 1, "one each: neither pool takes the whole budget");
+    assert!(p.plan.notes.iter().any(|n| n.starts_with("pool vm: 2 more wanted, 1 fit")), "{:?}", p.plan.notes);
 }
 
 #[tokio::test]
@@ -139,6 +139,7 @@ async fn a_worker_that_never_comes_online_is_stopped_and_replaced() {
     let p = c.tick().await;
     assert!(p.plan.actions.contains(&Action::Stop {
         name: runnerpoold::model::WorkerName::parse(&stuck).unwrap(),
+        repo: "o/r".into(),
         runner_id: Some(stuck_id),
         reason: Reason::WentOffline,
     }));
@@ -238,7 +239,10 @@ async fn a_crash_between_registering_and_launching_leaves_nothing_behind() {
     let id = w.gh.add_runner("rp-w-p70a-ct-deadbeef", "offline", false);
     let mut c = w.controller("");
     let p = c.tick().await;
-    assert_eq!(p.plan.actions, vec![Action::Deregister { name: "rp-w-p70a-ct-deadbeef".into(), runner_id: id }]);
+    assert_eq!(
+        p.plan.actions,
+        vec![Action::Deregister { name: "rp-w-p70a-ct-deadbeef".into(), repo: "o/r".into(), runner_id: id }]
+    );
     assert!(w.gh.runner("rp-w-p70a-ct-deadbeef").is_none());
 }
 
@@ -297,7 +301,11 @@ async fn an_incomplete_runner_list_defers_every_destructive_action() {
     // The full list reads fine on the next pass: now the cleanup and the launch happen.
     w.gh.hub().fail_runners_page = None;
     let p = c.tick().await;
-    assert!(p.plan.actions.contains(&Action::Deregister { name: "rp-w-p70a-ct-0000aaaa".into(), runner_id: stale }));
+    assert!(p.plan.actions.contains(&Action::Deregister {
+        name: "rp-w-p70a-ct-0000aaaa".into(),
+        repo: "o/r".into(),
+        runner_id: stale
+    }));
     assert!(
         p.plan.actions.iter().any(|a| matches!(a, Action::Stop { name, .. } if name.full == "rp-w-p70a-ct-1111bbbb"))
     );

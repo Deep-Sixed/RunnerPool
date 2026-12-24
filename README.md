@@ -80,7 +80,7 @@ worker launches.
 | 3 | GitHub job events, ephemeral registration, just-in-time runner config | **Done**: single-use JIT runners, one label each, deleted after the job |
 | 4 | Bounded pool implementation and benchmarks | **Done** for containers (1–4 workers, [w1–w4](docs/benchmarks/)) and microVMs (single jobs, [micro-benchmarks](docs/benchmarks/)) |
 | 5 | Failure recovery, cancellation, credential lifetime, isolation, resource exhaustion | **Partly done**: cleanup, egress and credential handling verified; cancellation and controller restart verified with real jobs; a host restart during a job and exhaustion not tested |
-| 6 | Integration with existing projects | **Started**: Dreaming's CI runs on RunnerPool ([status](#qualification-status)); one repository per host until multi-repository support exists |
+| 6 | Integration with existing projects | **Started**: Dreaming's CI runs on RunnerPool ([status](#qualification-status)); the only repository in production |
 | 7 | Rust controller service | **Merged**; in production on P70 for one repository, Dreaming, since 2026-12-24 ([status](#qualification-status)) |
 
 ## Security boundaries
@@ -139,11 +139,12 @@ containers for trusted CI, microVMs for untrusted or higher-risk work.
 - Untrusted public pull requests stay on GitHub-hosted runners until the owner decides
   otherwise.
 - Moving OmniLink's production CI onto RunnerPool needs the owner's approval.
-- One host serves one repository: each controller handles a single repository and holds a
-  host-wide launcher lock. Supporting several repositories from one controller, under a shared
-  host budget, is the next development priority.
-- The Dreaming service uses a container-only copy of `controller/runnerpool` with its own file
-  paths, kept on P70 and not in this repository. Multi-repository support should replace it.
+- One controller can serve several repositories under a shared host budget
+  ([how](controller/runnerpoold/README.md#several-repositories)). This is covered by automated
+  tests only; it has not run on a host.
+- The Dreaming service on P70 predates that. It uses a container-only copy of
+  `controller/runnerpool` with its own file paths, kept on P70 and not in this repository. The
+  standard launcher can replace it when the new controller is deployed.
 - A host restart during an active job, and microVM workers running real jobs under this
   controller, are not yet qualified.
 - Firecracker memory admission has allowed one VM live; refusing VMs under memory pressure is

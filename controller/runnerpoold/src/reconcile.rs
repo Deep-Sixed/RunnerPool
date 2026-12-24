@@ -5,19 +5,23 @@
 //! from what systemd and GitHub report, so a restarted controller picks up where the last
 //! one stopped. The rules:
 //!
-//! * **Unknown is not empty.** If the unit list is unknown, nothing happens. If the runner
-//!   list is unknown, nothing is started, stopped or deregistered. If a pool's demand is
-//!   unknown, that pool neither grows nor shrinks.
+//! * **Unknown is not empty.** If the unit list is unknown, nothing happens. If a
+//!   repository's runner list is unknown, nothing is started, stopped or deregistered for it.
+//!   If a pool's demand is unknown, that pool neither grows nor shrinks. Other repositories
+//!   carry on: every worker holds its share of the budget whatever GitHub says.
 //! * **Starting workers are supply.** A worker whose runner is not online yet still counts
 //!   against queued jobs, so a job seen on several passes gets one worker, not several.
 //! * **Caps count every worker.** Pool limits and the host budget include workers this
 //!   controller does not own (for example ones started with `runnerpool spawn`).
+//! * **The budget is shared fairly.** Each free slot goes to the waiting pool with the fewest
+//!   workers, then the one that launched least recently, so a busy repository cannot starve
+//!   a quiet one.
 //! * **Only owned workers are touched**: those whose name carries this controller's
 //!   instance id.
 //! * **Idle workers are deregistered before they are stopped**, so a job cannot be handed
 //!   to a worker that is being retired (GitHub refuses to delete a busy runner).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::backend::VmMemorySnapshot;
 use crate::config::{Config, Pool};
@@ -29,15 +33,22 @@ use crate::model::{GhRunner, Kind, Unit, UnitState, WorkerName, new_id};
 pub struct Observation {
     pub now: u64,
     pub units: Option<Vec<Unit>>,
-    pub runners: Option<Vec<GhRunner>>,
-    /// Complete queued and in-progress jobs.
-    pub jobs: Option<Vec<ForgeJob>>,
+    /// By repository. One that is missing here is unknown.
+    pub repos: BTreeMap<String, RepoState>,
     /// Host telemetry required for VM admission. None means unknown and fails closed.
     pub vm_memory: Option<VmMemorySnapshot>,
 }
 
+/// One repository as GitHub reported it. `None` means unknown.
+#[derive(Debug, Clone, Default)]
+pub struct RepoState {
+    pub runners: Option<Vec<GhRunner>>,
+    /// Complete queued and in-progress jobs.
+    pub jobs: Option<Vec<ForgeJob>>,
+}
+
 /// What the controller remembers between passes. Losing it (a restart) only delays
-/// scale-in and timeouts; it never causes a wrong stop.
+/// scale-in and timeouts, and forgets whose turn it is; it never causes a wrong stop.
 #[derive(Debug, Default)]
 pub struct Memory {
     /// When each pool last had queued jobs or busy workers. Starts at the first pass.
@@ -46,6 +57,8 @@ pub struct Memory {
     pub first_seen: HashMap<String, u64>,
     /// Consecutive failed launches per pool, and the time before which the pool waits.
     pub failures: HashMap<String, (u32, u64)>,
+    /// When a launch was last planned for each pool, to share a full budget in turn.
+    pub last_launch: HashMap<String, u64>,
 }
 
 impl Memory {
@@ -65,11 +78,11 @@ pub enum Action {
     /// Register a runner and start a worker for it.
     Launch { pool: String, kind: Kind, name: WorkerName },
     /// Stop a worker (timeout), then delete its registration unless GitHub says it is busy.
-    Stop { name: WorkerName, runner_id: Option<u64>, reason: Reason },
+    Stop { name: WorkerName, repo: String, runner_id: Option<u64>, reason: Reason },
     /// Scale in: delete the idle worker's registration first, and stop it only if that worked.
-    Retire { name: WorkerName, runner_id: u64 },
+    Retire { name: WorkerName, repo: String, runner_id: u64 },
     /// Delete a registration that has no local worker.
-    Deregister { name: String, runner_id: u64 },
+    Deregister { name: String, repo: String, runner_id: u64 },
     /// Clear a failed unit's record.
     ResetFailed { name: WorkerName },
 }
@@ -95,6 +108,7 @@ impl Reason {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PoolStatus {
     pub pool: String,
+    pub repo: String,
     pub queued: Option<u32>,
     pub starting: u32,
     pub idle: u32,
@@ -121,6 +135,8 @@ enum Phase {
     Idle,
     Busy,
     Stopping,
+    /// The repository's runner list is unknown.
+    Unknown,
     /// Being stopped this pass.
     Doomed,
 }
@@ -130,7 +146,21 @@ struct Worker<'a> {
     pool: Option<&'a Pool>,
     phase: Phase,
     age: u64,
-    runner: Option<&'a GhRunner>,
+    /// The registration, and the repository it is in.
+    runner: Option<(&'a str, &'a GhRunner)>,
+}
+
+/// A pool that wants more workers this pass.
+struct Need<'a> {
+    pool: &'a Pool,
+    /// Index of its status in the plan.
+    status: usize,
+    wanted: u32,
+    /// Most this pass may start, from the pool's own `max`.
+    room: u32,
+    /// Workers it already has.
+    live: u32,
+    granted: u32,
 }
 
 pub fn plan(cfg: &Config, obs: &Observation, mem: &mut Memory) -> Plan {
@@ -164,29 +194,45 @@ pub fn plan(cfg: &Config, obs: &Observation, mem: &mut Memory) -> Plan {
     let live: Vec<&Unit> = units.iter().filter(|u| u.state != UnitState::Failed).collect();
     let mut cpus_used: u64 = 0;
     let mut mem_used: u64 = 0;
-    let mut of_kind: HashMap<Kind, u32> = HashMap::new();
+    // Workers that belong to no configured pool; they count against every pool of their kind.
+    let mut foreign: HashMap<Kind, u32> = HashMap::new();
     for u in &live {
         let (c, m) = match u.name.owned_pool(&cfg.instance).and_then(|n| cfg.pool(n)) {
             Some(pool) if pool.kind == u.name.kind => (pool.cpus, pool.memory_mib),
-            _ => cfg.foreign_size(u.name.kind),
+            _ => {
+                *foreign.entry(u.name.kind).or_default() += 1;
+                cfg.foreign_size(u.name.kind)
+            }
         };
         cpus_used += c as u64;
         mem_used += m;
-        *of_kind.entry(u.name.kind).or_default() += 1;
     }
 
-    let Some(runners) = obs.runners.as_ref() else {
-        p.notes.push("runner list unknown: no launches, stops or deregistrations this pass".into());
-        return p;
-    };
-    let by_name: HashMap<&str, &GhRunner> = runners.iter().map(|r| (r.name.as_str(), r)).collect();
+    let runners_of = |repo: &str| obs.repos.get(repo).and_then(|s| s.runners.as_ref());
+    let jobs_of = |repo: &str| obs.repos.get(repo).and_then(|s| s.jobs.as_ref());
+    for repo in cfg.repos() {
+        if runners_of(repo).is_none() {
+            p.notes
+                .push(format!("{repo}: runner list unknown: no launches, stops or deregistrations for it this pass"));
+        }
+    }
+    let mut by_name: HashMap<&str, (&str, &GhRunner)> = HashMap::new();
+    for (repo, state) in &obs.repos {
+        for r in state.runners.iter().flatten() {
+            by_name.insert(r.name.as_str(), (repo.as_str(), r));
+        }
+    }
     let t = cfg.timeouts;
 
     // Runners GitHub reports as running a job. A worker named here is never stopped for a
     // missing registration: GitHub's runner list can lag or omit a runner mid-job.
-    let running_jobs: Option<HashSet<&str>> = obs.jobs.as_ref().map(|jobs| {
-        jobs.iter().filter(|j| j.status == "in_progress").filter_map(|j| j.runner_name.as_deref()).collect()
-    });
+    let running_jobs: HashSet<&str> = obs
+        .repos
+        .values()
+        .flat_map(|s| s.jobs.iter().flatten())
+        .filter(|j| j.status == "in_progress")
+        .filter_map(|j| j.runner_name.as_deref())
+        .collect();
 
     // Classify our live workers.
     let mut workers: Vec<Worker> = Vec::new();
@@ -198,33 +244,44 @@ pub fn plan(cfg: &Config, obs: &Observation, mem: &mut Memory) -> Plan {
         let runner = by_name.get(u.name.full.as_str()).copied();
         let mut phase = match (u.state, runner) {
             (UnitState::Stopping, _) => Phase::Stopping,
-            (_, Some(r)) if r.busy => Phase::Busy,
-            (_, Some(r)) if r.online() => Phase::Idle,
+            (_, Some((_, r))) if r.busy => Phase::Busy,
+            (_, Some((_, r))) if r.online() => Phase::Idle,
+            (_, None) if pool.is_some_and(|pl| runners_of(&pl.repo).is_none()) => Phase::Unknown,
             _ => Phase::Starting,
         };
         let reason = match phase {
-            Phase::Starting if age >= t.register_s => match (runner, &running_jobs) {
+            Phase::Starting if age >= t.register_s => match (runner, pool) {
                 // Offline but registered: the stop deletes the registration first, and GitHub
                 // refuses that for a busy runner.
-                (Some(_), _) => Some(Reason::WentOffline),
+                (Some((repo, _)), _) => Some((Reason::WentOffline, repo)),
                 // No registration to protect it: stop only if GitHub's job list is complete and
                 // names no running job on this worker.
-                (None, Some(running)) if running.contains(u.name.full.as_str()) => {
+                (None, _) if running_jobs.contains(u.name.full.as_str()) => {
                     p.notes.push(format!("{} has no registration but is running a job; kept", u.name.full));
                     phase = Phase::Busy;
                     None
                 }
-                (None, Some(_)) => Some(Reason::NeverOnline),
+                // Its repository may no longer be in the config, so its state is unknown.
                 (None, None) => {
+                    p.notes.push(format!("{} has no registration and its pool is not configured; kept", u.name.full));
+                    None
+                }
+                (None, Some(pl)) if jobs_of(&pl.repo).is_some() => Some((Reason::NeverOnline, pl.repo.as_str())),
+                (None, Some(_)) => {
                     p.notes.push(format!("{} has no registration and the job list is unknown; kept", u.name.full));
                     None
                 }
             },
             _ => None,
         };
-        if let Some(reason) = reason {
+        if let Some((reason, repo)) = reason {
             phase = Phase::Doomed;
-            p.actions.push(Action::Stop { name: u.name.clone(), runner_id: runner.map(|r| r.id), reason });
+            p.actions.push(Action::Stop {
+                name: u.name.clone(),
+                repo: repo.to_string(),
+                runner_id: runner.map(|(_, r)| r.id),
+                reason,
+            });
         }
         workers.push(Worker { unit: u, pool, phase, age, runner });
     }
@@ -232,7 +289,8 @@ pub fn plan(cfg: &Config, obs: &Observation, mem: &mut Memory) -> Plan {
     // Registrations of ours with no live worker: delete, unless busy (GitHub would refuse;
     // it goes offline and is deleted on a later pass).
     let live_names: HashSet<&str> = live.iter().map(|u| u.name.full.as_str()).collect();
-    for r in runners {
+    let registered = obs.repos.iter().flat_map(|(repo, s)| s.runners.iter().flatten().map(move |r| (repo, r)));
+    for (repo, r) in registered {
         let ours = WorkerName::parse(&r.name).is_some_and(|n| n.owned_pool(&cfg.instance).is_some());
         if !ours || live_names.contains(r.name.as_str()) {
             continue;
@@ -240,7 +298,7 @@ pub fn plan(cfg: &Config, obs: &Observation, mem: &mut Memory) -> Plan {
         if r.busy {
             p.notes.push(format!("{} is busy on GitHub with no local worker; left until it goes offline", r.name));
         } else {
-            p.actions.push(Action::Deregister { name: r.name.clone(), runner_id: r.id });
+            p.actions.push(Action::Deregister { name: r.name.clone(), repo: repo.clone(), runner_id: r.id });
         }
     }
 
@@ -273,28 +331,31 @@ pub fn plan(cfg: &Config, obs: &Observation, mem: &mut Memory) -> Plan {
             .saturating_sub(expected.saturating_sub(memory.cgroup_used_bytes))
     });
 
-    // Per pool: grow to demand, or shrink after a quiet period.
+    // Per pool: note the workers it needs, or shrink after a quiet period.
+    let mut needs: Vec<Need> = Vec::new();
     for pool in &cfg.pools {
         let mine: Vec<&Worker> = workers.iter().filter(|w| w.pool.is_some_and(|pl| pl.name == pool.name)).collect();
         let count = |ph: Phase| mine.iter().filter(|w| w.phase == ph).count() as u32;
-        let pool_jobs: Vec<&ForgeJob> = obs
-            .jobs
-            .as_ref()
-            .map(|jobs| jobs.iter().filter(|j| cfg.job_matches(pool, &j.labels)).collect())
-            .unwrap_or_default();
-        let queued = obs.jobs.as_ref().map(|jobs| {
-            jobs.iter().filter(|j| j.status == "queued" && cfg.job_matches(pool, &j.labels)).count() as u32
-        });
+        let jobs = jobs_of(&pool.repo);
+        let pool_jobs: Vec<&ForgeJob> =
+            jobs.into_iter().flatten().filter(|j| cfg.job_matches(pool, &j.labels)).collect();
+        let queued = jobs.map(|_| pool_jobs.iter().filter(|j| j.status == "queued").count() as u32);
+        let others = foreign.get(&pool.kind).copied().unwrap_or(0);
         let mut st = PoolStatus {
             pool: pool.name.clone(),
+            repo: pool.repo.clone(),
             queued,
             starting: count(Phase::Starting),
             idle: count(Phase::Idle),
             busy: count(Phase::Busy),
             stopping: count(Phase::Stopping) + count(Phase::Doomed),
-            others_of_kind: of_kind.get(&pool.kind).copied().unwrap_or(0) - mine.len() as u32,
+            others_of_kind: others,
             ..Default::default()
         };
+        if runners_of(&pool.repo).is_none() {
+            p.pools.push(st);
+            continue;
+        }
         let Some(queued) = queued else {
             p.notes.push(format!("pool {}: queued jobs unknown; not scaling", pool.name));
             p.pools.push(st);
@@ -320,7 +381,8 @@ pub fn plan(cfg: &Config, obs: &Observation, mem: &mut Memory) -> Plan {
                                 {
                                     p.actions.push(Action::Stop {
                                         name: worker.unit.name.clone(),
-                                        runner_id: worker.runner.map(|r| r.id),
+                                        repo: pool.repo.clone(),
+                                        runner_id: worker.runner.map(|(_, r)| r.id),
                                         reason: Reason::MaxJobTime,
                                     });
                                 }
@@ -337,51 +399,15 @@ pub fn plan(cfg: &Config, obs: &Observation, mem: &mut Memory) -> Plan {
             if let Some(&(n, until)) = mem.failures.get(&pool.name).filter(|f| f.1 > now) {
                 p.notes.push(format!("pool {}: {n} failed launches; waiting {} s", pool.name, until - now));
             } else {
-                let used = of_kind.entry(pool.kind).or_default();
-                let room_pool = pool.max.saturating_sub(*used);
-                let room_cpu = (cfg.budget.cpus as u64).saturating_sub(cpus_used) / pool.cpus as u64;
-                let room_mem = cfg.budget.memory_mib.saturating_sub(mem_used) / pool.memory_mib;
-                let n = (want - supply).min(room_pool).min(room_cpu.min(room_mem) as u32);
-                if n < want - supply {
-                    p.notes.push(format!(
-                        "pool {}: {} more wanted, {n} fit (pool max {}, {} of kind running, budget {}/{} cpus {}/{} MiB used)",
-                        pool.name,
-                        want - supply,
-                        pool.max,
-                        *used,
-                        cpus_used,
-                        cfg.budget.cpus,
-                        mem_used,
-                        cfg.budget.memory_mib
-                    ));
-                }
-                let mut allowed = n;
-                if pool.kind == Kind::Vm && n > 0 {
-                    if let Some(memory) = &obs.vm_memory {
-                        let commitment = pool.memory_mib.saturating_mul(1024 * 1024);
-                        let safe = vm_memory_remaining.unwrap_or_default();
-                        let mem_room = safe.checked_div(commitment).unwrap_or(0).min(u32::MAX as u64) as u32;
-                        allowed = allowed.min(mem_room);
-                        if allowed < n {
-                            p.notes.push(format!("pool {}: VM memory admission allows {allowed} of {n} starts (available={}MiB reserve={}MiB remaining_commitment={}MiB next_commitment={}MiB)", pool.name, memory.available_bytes() / (1024 * 1024), cfg.budget.memory_reserve_mib, safe / (1024 * 1024), commitment / (1024 * 1024)));
-                        }
-                        vm_memory_remaining = Some(safe.saturating_sub((allowed as u64).saturating_mul(commitment)));
-                    } else {
-                        allowed = 0;
-                        p.notes.push(format!(
-                            "pool {}: VM memory telemetry unavailable; deferring provisioning",
-                            pool.name
-                        ));
-                    }
-                }
-                for _ in 0..allowed {
-                    let name = WorkerName::new(pool.kind, &cfg.instance, &pool.name, &new_id());
-                    p.actions.push(Action::Launch { pool: pool.name.clone(), kind: pool.kind, name });
-                    *used += 1;
-                    cpus_used += pool.cpus as u64;
-                    mem_used += pool.memory_mib;
-                }
-                st.launch = allowed;
+                let live = mine.len() as u32;
+                needs.push(Need {
+                    pool,
+                    status: p.pools.len(),
+                    wanted: want - supply,
+                    room: pool.max.saturating_sub(live + others),
+                    live,
+                    granted: 0,
+                });
             }
         } else if supply > want && st.idle > 0 {
             let quiet = now.saturating_sub(mem.last_demand[&pool.name]);
@@ -390,13 +416,77 @@ pub fn plan(cfg: &Config, obs: &Observation, mem: &mut Memory) -> Plan {
                 let mut idle: Vec<&&Worker> = mine.iter().filter(|w| w.phase == Phase::Idle).collect();
                 idle.sort_by_key(|w| std::cmp::Reverse(w.age)); // oldest first
                 for w in idle.into_iter().take(excess) {
-                    let runner_id = w.runner.expect("idle workers have a runner").id;
-                    p.actions.push(Action::Retire { name: w.unit.name.clone(), runner_id });
+                    let (repo, r) = w.runner.expect("idle workers have a runner");
+                    p.actions.push(Action::Retire {
+                        name: w.unit.name.clone(),
+                        repo: repo.to_string(),
+                        runner_id: r.id,
+                    });
                 }
                 st.retire = excess as u32;
             }
         }
         p.pools.push(st);
+    }
+
+    // Share the budget one worker at a time. A pool whose next worker does not fit is passed
+    // over, so capacity is not held empty for it.
+    let mib = |m: u64| m.saturating_mul(1024 * 1024);
+    let budget_fits = |pool: &Pool, cpus_used: u64, mem_used: u64| {
+        cpus_used + pool.cpus as u64 <= cfg.budget.cpus as u64 && mem_used + pool.memory_mib <= cfg.budget.memory_mib
+    };
+    while let Some(n) = needs
+        .iter_mut()
+        .filter(|n| n.granted < n.wanted.min(n.room) && budget_fits(n.pool, cpus_used, mem_used))
+        .filter(|n| n.pool.kind != Kind::Vm || vm_memory_remaining.is_some_and(|left| left >= mib(n.pool.memory_mib)))
+        .min_by_key(|n| (n.live + n.granted, mem.last_launch.get(&n.pool.name).copied().unwrap_or(0)))
+    {
+        let pool = n.pool;
+        let name = WorkerName::new(pool.kind, &cfg.instance, &pool.name, &new_id());
+        p.actions.push(Action::Launch { pool: pool.name.clone(), kind: pool.kind, name });
+        n.granted += 1;
+        cpus_used += pool.cpus as u64;
+        mem_used += pool.memory_mib;
+        if pool.kind == Kind::Vm {
+            vm_memory_remaining = vm_memory_remaining.map(|left| left - mib(pool.memory_mib));
+        }
+        p.pools[n.status].launch = n.granted;
+    }
+    for n in &needs {
+        let pool = n.pool;
+        if n.granted > 0 {
+            mem.last_launch.insert(pool.name.clone(), now);
+        }
+        if n.granted == n.wanted {
+            continue;
+        }
+        let vm_limited = pool.kind == Kind::Vm && n.granted < n.room && budget_fits(pool, cpus_used, mem_used);
+        p.notes.push(match (&obs.vm_memory, vm_limited) {
+            (None, true) => format!("pool {}: VM memory telemetry unavailable; deferring provisioning", pool.name),
+            (Some(memory), true) => format!(
+                "pool {}: VM memory admission allows {} of {} starts (available={}MiB reserve={}MiB remaining_commitment={}MiB next_commitment={}MiB)",
+                pool.name,
+                n.granted,
+                n.wanted,
+                memory.available_bytes() / (1024 * 1024),
+                cfg.budget.memory_reserve_mib,
+                vm_memory_remaining.unwrap_or(0) / (1024 * 1024),
+                pool.memory_mib
+            ),
+            (_, false) => format!(
+                "pool {}: {} more wanted, {} fit (pool max {}, {} running, {} not ours, budget {}/{} cpus {}/{} MiB used)",
+                pool.name,
+                n.wanted,
+                n.granted,
+                pool.max,
+                n.live,
+                p.pools[n.status].others_of_kind,
+                cpus_used,
+                cfg.budget.cpus,
+                mem_used,
+                cfg.budget.memory_mib
+            ),
+        });
     }
     p
 }

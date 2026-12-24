@@ -15,8 +15,10 @@ pub struct Config {
     /// (`rp-w-<instance>-<pool>-<id>`). Workers without this id are never stopped or
     /// deregistered by this controller. Lower-case letter first, then up to 11 of [a-z0-9].
     pub instance: String,
-    /// Repository the workers register with, `owner/name`.
-    pub repo: String,
+    /// Repository for pools that do not name their own, `owner/name`.
+    #[serde(default)]
+    pub repo: Option<String>,
+    /// One token for every repository in this file; it must cover all of them.
     #[serde(default = "default_token_file")]
     pub token_file: PathBuf,
     #[serde(default = "default_api_url")]
@@ -85,8 +87,13 @@ impl Default for Timeouts {
 pub struct Pool {
     /// Short pool name, part of every worker name. Lower-case letter first, then up to 7 of [a-z0-9].
     pub name: String,
+    /// Repository this pool's workers register with and take jobs from; defaults to the
+    /// top-level `repo`. Always set after [`Config::parse`]. To move a pool to another
+    /// repository, rename it too: a worker's repository is known only through its pool name.
+    #[serde(default)]
+    pub repo: String,
     pub kind: Kind,
-    /// Unique custom routing label assigned to this pool's runners.
+    /// Custom routing label assigned to this pool's runners; unique within the repository.
     pub label: String,
     /// Extra labels registered on this pool's runners and accepted in demand matching.
     /// Empty by default: a runner with only its custom label cannot be reached by a workflow
@@ -94,7 +101,8 @@ pub struct Pool {
     /// that no workflow outside the pool asks for a subset of these labels.
     #[serde(default)]
     pub capabilities: Vec<String>,
-    /// Most workers of this kind at once, counting workers this controller does not own.
+    /// Most workers of this pool at once, counting workers of its kind that belong to no
+    /// configured pool. Workers of other pools count only against the budget.
     pub max: u32,
     /// Idle workers kept ready with no queued job.
     #[serde(default)]
@@ -143,18 +151,55 @@ impl Config {
     }
 
     pub fn parse(text: &str) -> Result<Config> {
-        let cfg: Config = toml::from_str(text).context("parsing config")?;
+        let mut cfg: Config = toml::from_str(text).context("parsing config")?;
+        cfg.resolve_repos()?;
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Gives every pool its repository, and one spelling per repository: GitHub ignores case,
+    /// and two spellings would be observed, and served, twice.
+    fn resolve_repos(&mut self) -> Result<()> {
+        let mut seen: Vec<String> = Vec::new();
+        for p in &mut self.pools {
+            if p.repo.is_empty() {
+                p.repo = match &self.repo {
+                    Some(r) => r.clone(),
+                    None => bail!("pool {}: no repo, and no top-level repo to default to", p.name),
+                };
+            }
+            match seen.iter().find(|s| s.eq_ignore_ascii_case(&p.repo)) {
+                Some(s) => p.repo = s.clone(),
+                None => seen.push(p.repo.clone()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Every repository some pool serves, in config order, once each.
+    pub fn repos(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        for p in &self.pools {
+            if !out.contains(&p.repo.as_str()) {
+                out.push(&p.repo);
+            }
+        }
+        out
     }
 
     pub fn validate(&self) -> Result<()> {
         if !short_name(&self.instance, 11) {
             bail!("instance {:?}: a lower-case letter, then up to 11 of [a-z0-9]", self.instance);
         }
-        let parts: Vec<&str> = self.repo.split('/').collect();
-        if parts.len() != 2 || parts.iter().any(|p| p.is_empty()) {
-            bail!("repo {:?} must be owner/name", self.repo);
+        for repo in self.repo.as_deref().into_iter().chain(self.repos()) {
+            let parts: Vec<&str> = repo.split('/').collect();
+            let ok = |s: &&str| {
+                !matches!(*s, "" | "." | "..")
+                    && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            };
+            if parts.len() != 2 || !parts.iter().all(ok) {
+                bail!("repo {repo:?} must be owner/name");
+            }
         }
         if self.poll_interval_s < 5 {
             bail!("poll_interval_s must be at least 5 (GitHub API rate limits)");
@@ -181,8 +226,8 @@ impl Config {
             if p.label.is_empty() || p.label.contains(',') || p.label.contains(char::is_whitespace) {
                 bail!("pool {}: label {:?} must be one non-empty label", p.name, p.label);
             }
-            if !labels.insert(p.label.to_ascii_lowercase()) {
-                bail!("pool {}: label {:?} is used by another pool", p.name, p.label);
+            if !labels.insert((p.repo.clone(), p.label.to_ascii_lowercase())) {
+                bail!("pool {}: label {:?} is used by another pool of {}", p.name, p.label, p.repo);
             }
             let mut capabilities = HashSet::new();
             for label in std::iter::once(&p.label).chain(p.capabilities.iter()) {
@@ -319,5 +364,24 @@ memory_mib = 5120
         );
         assert!(Config::parse(&dup).is_err(), "labels must differ, ignoring case");
         assert!(Config::parse(&format!("{OK}\nsurprise = 1\n")).is_err(), "unknown keys are rejected");
+    }
+
+    #[test]
+    fn pools_can_name_their_own_repository() {
+        let two = format!(
+            "{OK}\n[[pool]]\nname = \"b\"\nrepo = \"o/two\"\nkind = \"container\"\nlabel = \"runnerpool-exp\"\nmax = 1\ncpus = 3\nmemory_mib = 5120\n"
+        );
+        let c = Config::parse(&two).expect("the same label is fine in another repository");
+        assert_eq!(c.repos(), ["o/r", "o/two"]);
+        assert_eq!(c.pools[0].repo, "o/r", "inherits the default");
+
+        // Another spelling of the same repository is the same repository.
+        assert!(Config::parse(&two.replace("o/two", "O/R")).is_err(), "label clash in one repository");
+        let c = Config::parse(&two.replace("o/two", "O/R").replacen("runnerpool-exp", "other", 1)).unwrap();
+        assert_eq!(c.repos(), ["o/r"]);
+
+        assert!(Config::parse(&OK.replace("repo = \"o/r\"\n", "")).is_err(), "a pool with no repository");
+        assert!(Config::parse(&two.replace("o/two", "o/../x")).is_err());
+        assert!(Config::parse(&two.replace("o/two", "o/..")).is_err());
     }
 }

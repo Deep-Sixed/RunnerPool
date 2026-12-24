@@ -4,9 +4,12 @@
 # Owner id in every worker name this controller starts (rp-w-<instance>-<pool>-<id>).
 # Workers without it, such as ones from `runnerpool spawn`, are counted but never touched.
 instance = "p70a"
+# Repository for every pool that does not name its own.
 repo = "OWNER/REPO"
+# One token for every repository in this file; give it access to exactly those.
 #token_file = "/etc/runnerpool/github.token"   # root-owned, 0400 or 0600
 #api_url = "https://api.github.com"
+# Raise this when serving several repositories: see "GitHub API use" in README.md.
 #poll_interval_s = 15
 #launcher = "/usr/local/sbin/runnerpool"
 #secret_dir = "/run/runnerpool"
@@ -14,7 +17,7 @@ repo = "OWNER/REPO"
 # WSL interop is disabled; Linux MemAvailable reflects the WSL VM memory limit.
 #windows_memory_telemetry = false
 
-# Shared by every pool and by workers this controller does not own. Matches the existing
+# Shared by every pool, whatever its repository, and by workers this controller does not own. Matches the existing
 # caps: 6 CPUs and 12 GiB for each of the container and microVM pools on P70.
 [budget]
 cpus = 6
@@ -40,6 +43,18 @@ max = 2
 min_idle = 0
 cpus = 3
 memory_mib = 5120       # --memory=5g in the container launcher
+
+# A pool for another repository. Free capacity goes to the waiting pool with the fewest
+# workers, then to the one that launched least recently; `max` caps each pool by itself.
+# To move a pool to another repository, give it a new name as well.
+#[[pool]]
+#name = "other"
+#repo = "OWNER/OTHER"
+#kind = "container"
+#label = "runnerpool-other"
+#max = 1
+#cpus = 3
+#memory_mib = 5120
 
 #[[pool]]
 #name = "vm"
