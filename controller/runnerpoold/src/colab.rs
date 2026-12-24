@@ -540,6 +540,10 @@ struct CachedProxy {
 #[derive(Default)]
 struct ManagerInner {
     proxies: HashMap<String, CachedProxy>,
+    /// Endpoints allocated by this process whose post-assign state persistence AND
+    /// immediate rollback `unassign` both failed. Kept in memory so subsequent passes retry
+    /// cleanup (and persist once disk recovers) without ever touching foreign sessions.
+    untracked_orphans: Vec<PersistedRuntime>,
 }
 
 /// Manages owned Colab runtimes across controller ticks and restarts:
@@ -630,9 +634,11 @@ impl ColabManager {
                 ColabError::Unavailable(format!("renaming {} -> {}: {e}", tmp.display(), path.display()))
             })?;
             if let Some(parent) = path.parent() {
-                if let Ok(dir) = std::fs::File::open(parent) {
-                    let _ = dir.sync_all();
-                }
+                let dir = std::fs::File::open(parent).map_err(|e| {
+                    ColabError::Unavailable(format!("opening parent {} for fsync: {e}", parent.display()))
+                })?;
+                dir.sync_all()
+                    .map_err(|e| ColabError::Unavailable(format!("fsyncing parent {}: {e}", parent.display())))?;
             }
             Ok(())
         };
@@ -666,8 +672,15 @@ impl ColabManager {
         let mut inner = self.inner.lock().await;
         let mut state = self.load_state()?;
 
-        // Keep only owned runtimes that still exist remotely; refresh proxy credentials in memory.
+        // Keep only owned runtimes that still exist remotely; merge any in-memory
+        // double-failure orphans so they are persisted once disk recovers and drained ASAP.
+        inner.untracked_orphans.retain(|rt| remote_by_ep.contains_key(rt.endpoint.as_str()));
         state.runtimes.retain(|rt| remote_by_ep.contains_key(rt.endpoint.as_str()));
+        for orphan in &inner.untracked_orphans {
+            if !state.runtimes.iter().any(|rt| rt.endpoint == orphan.endpoint) {
+                state.runtimes.push(orphan.clone());
+            }
+        }
         inner.proxies.clear();
         for rt in &mut state.runtimes {
             if let Some(remote) = remote_by_ep.get(rt.endpoint.as_str()) {
@@ -685,7 +698,16 @@ impl ColabManager {
             state.throttled_until = None;
         }
         if !read_only {
-            self.save_state(&state)?;
+            if let Err(e) = self.save_state(&state) {
+                // If we are carrying in-memory double-failure orphans and disk is still
+                // unwritable, still surface the snapshot so reconciliation can drain them!
+                if inner.untracked_orphans.is_empty() {
+                    return Err(e);
+                }
+                tracing::warn!(error = %e, orphans = inner.untracked_orphans.len(), "state save still failing while draining untracked Colab orphans");
+            } else {
+                inner.untracked_orphans.clear();
+            }
         }
 
         let owned_runtimes: Vec<OwnedRuntimeInfo> = state
@@ -795,9 +817,31 @@ impl ColabManager {
                     Ok(()) => Err(ColabError::Unavailable(format!(
                         "persisting colab state failed ({save_err}); rolled back newly assigned runtime {ep}"
                     ))),
-                    Err(unassign_err) => Err(ColabError::Unavailable(format!(
-                        "persisting colab state failed ({save_err}); rollback unassign of {ep} also failed ({unassign_err})"
-                    ))),
+                    Err(unassign_err) => {
+                        // Double failure: track this endpoint in memory with timestamps 0 so
+                        // subsequent reconciliation passes immediately emit DrainColabRuntime
+                        // until unassign succeeds (and persist it once disk recovers).
+                        if !inner.untracked_orphans.iter().any(|rt| rt.endpoint == ep) {
+                            inner.untracked_orphans.push(PersistedRuntime {
+                                endpoint: ep.clone(),
+                                pool: pool.name.clone(),
+                                shape,
+                                created_at: 0,
+                                last_active_at: 0,
+                                max_workers,
+                                workers: Vec::new(),
+                            });
+                        }
+                        tracing::error!(
+                            endpoint = %ep,
+                            save_error = %save_err,
+                            rollback_error = %unassign_err,
+                            "double failure: retained endpoint in memory for automatic drain retry"
+                        );
+                        Err(ColabError::Unavailable(format!(
+                            "persisting colab state failed ({save_err}); rollback unassign of {ep} also failed ({unassign_err}); queued for automatic drain retry"
+                        )))
+                    }
                 };
             }
             return Err(save_err);
@@ -831,6 +875,20 @@ impl ColabManager {
             live_units.iter().filter(|u| u.state != UnitState::Failed).map(|u| u.name.full.as_str()).collect();
 
         let mut inner = self.inner.lock().await;
+        let orphan_pos = inner.untracked_orphans.iter().position(|rt| rt.endpoint == endpoint);
+        if let Some(opos) = orphan_pos {
+            self.client.unassign(endpoint).await?;
+            inner.untracked_orphans.remove(opos);
+            inner.proxies.remove(endpoint);
+            if let Ok(mut state) = self.load_state() {
+                let before = state.runtimes.len();
+                state.runtimes.retain(|rt| rt.endpoint != endpoint);
+                if state.runtimes.len() != before {
+                    let _ = self.save_state(&state);
+                }
+            }
+            return Ok(true);
+        }
         let mut state = self.load_state()?;
         let Some(pos) = state.runtimes.iter().position(|rt| rt.endpoint == endpoint) else {
             return Ok(false);
@@ -875,6 +933,7 @@ mod tests {
         unassigns: Vec<String>,
         oauth_calls: usize,
         create_dir_on_assign: Option<std::path::PathBuf>,
+        fail_unassign: bool,
     }
 
     #[derive(Clone)]
@@ -997,6 +1056,9 @@ mod tests {
     ) -> Response {
         assert_eq!(headers.get("x-goog-colab-token").and_then(|v| v.to_str().ok()), Some("xsrf-unassign"));
         let mut s = m.0.lock().unwrap();
+        if s.fail_unassign {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "simulated unassign outage").into_response();
+        }
         s.unassigns.push(ep.clone());
         s.assignments.retain(|(e, _)| e != &ep);
         (StatusCode::OK, xssi(json!({}))).into_response()
@@ -1218,5 +1280,51 @@ mod tests {
         assert_eq!(st.assign_posts, 1, "assign succeeded before save failed");
         assert_eq!(st.unassigns, vec!["m-s-test1"], "newly assigned runtime immediately rolled back");
         assert_eq!(st.assignments, vec![("m-s-browser-personal".into(), 0)], "personal session untouched");
+    }
+
+    #[tokio::test]
+    async fn double_failure_retains_orphan_in_memory_and_drains_on_recovery() {
+        let (mock, url) = start_mock().await;
+        mock.0.lock().unwrap().assignments.push(("m-s-browser-personal".into(), 0));
+        let dir = tempfile::tempdir().unwrap();
+        let bad_state_path = dir.path().join("colab-runtimes.json");
+        mock.0.lock().unwrap().create_dir_on_assign = Some(bad_state_path.clone());
+        mock.0.lock().unwrap().fail_unassign = true;
+
+        let cfg = ColabConfig {
+            credentials_file: dir.path().join("unused"),
+            min_compute_units: 50.0,
+            max_runtimes: 2,
+            idle_drain_s: 60,
+            max_runtime_s: 3600,
+            throttle_cooldown_s: 1800,
+            state_file: bad_state_path.clone(),
+            domain: url.clone(),
+            token_url: format!("{url}/oauth2/token"),
+            worker_helper: "/bin/true".into(),
+            runner_version: "2.339.1".into(),
+        };
+        let mgr = ColabManager::new("p70a".into(), cfg, test_creds()).unwrap();
+        let pool = test_pool("cb", ColabShape::Standard, 2);
+
+        // Both state save and immediate rollback unassign fail.
+        let err = mgr.allocate_worker_slot(&pool, "rp-c-p70a-cb-11111111", 1000).await.unwrap_err();
+        assert!(err.to_string().contains("queued for automatic drain retry"), "{err}");
+
+        // Even while disk is still broken (directory blocking state_file), snapshot surfaces
+        // the untracked orphan with created_at=0 so reconciliation immediately emits DrainColabRuntime.
+        std::fs::remove_dir(&bad_state_path).unwrap(); // disk recovers
+        let snap = mgr.snapshot(&[], 1015, false).await.unwrap();
+        assert_eq!(snap.owned_runtimes.len(), 1);
+        assert_eq!(snap.owned_runtimes[0].endpoint, "m-s-test1");
+        assert_eq!(snap.owned_runtimes[0].created_at, 0);
+        assert_eq!(snap.foreign_assignments, 1);
+
+        // Once Colab unassign recovers, drain removes ONLY m-s-test1 and preserves personal session.
+        mock.0.lock().unwrap().fail_unassign = false;
+        assert!(mgr.drain_runtime("m-s-test1", &[]).await.unwrap());
+        let st = mock.0.lock().unwrap();
+        assert_eq!(st.unassigns, vec!["m-s-test1"]);
+        assert_eq!(st.assignments, vec![("m-s-browser-personal".into(), 0)]);
     }
 }

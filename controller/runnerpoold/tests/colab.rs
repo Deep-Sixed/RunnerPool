@@ -373,3 +373,33 @@ async fn reboot_recovery_drains_owned_orphans_without_touching_personal_sessions
     assert_eq!(w.host.st().colab_drains, vec![owned_ep]);
     assert_eq!(w.host.st().colab_foreign_endpoints, vec!["m-s-personal-colab"]);
 }
+
+#[tokio::test]
+async fn runner_pickup_lag_between_runners_and_jobs_does_not_launch_extra_worker() {
+    let w = World::new().await;
+    let mut c = w.controller(COLAB_STANDALONE);
+    w.gh.queue(&["runnerpool-colab-exp"]);
+    let p = c.tick().await;
+    assert_eq!(count_launches(&p, Kind::Colab), 1);
+    let worker = colab_workers(&w).pop().unwrap();
+
+    // Simulate GitHub's eventual consistency lag at job pickup: /actions/runners already reports
+    // the worker as `busy = true`, while /actions/runs/.../jobs still lists the job as `queued`.
+    {
+        let mut h = w.gh.hub();
+        let r = h.runners.iter_mut().find(|r| r.name == worker).unwrap();
+        r.status = "online".into();
+        r.busy = true;
+    }
+    w.clock.advance(5);
+    let p = c.tick().await;
+    assert_eq!(count_launches(&p, Kind::Colab), 0, "busy runner already covers the lagging queued job");
+    assert_eq!(colab_workers(&w).len(), 1);
+
+    // A genuinely second queued job arrives while the first is still lagging: launches exactly 1.
+    w.gh.queue(&["runnerpool-colab-exp"]);
+    w.clock.advance(5);
+    let p = c.tick().await;
+    assert_eq!(count_launches(&p, Kind::Colab), 1, "only the truly unserved second job gets a worker");
+    assert_eq!(colab_workers(&w).len(), 2);
+}

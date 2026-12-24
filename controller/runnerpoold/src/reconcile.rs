@@ -350,21 +350,32 @@ pub fn plan(cfg: &Config, obs: &Observation, mem: &mut Memory) -> Plan {
     // overflow demand in Phase 2.
     let mut local_needs: Vec<Need> = Vec::new();
     let mut pool_workers: Vec<Vec<&Worker>> = Vec::with_capacity(cfg.pools.len());
-    for pool in &cfg.pools {
+    // Workers that GitHub's /actions/runners already reports as `busy` before the eventually
+    // consistent /actions/runs/.../jobs endpoint flips their job from `queued` to `in_progress`.
+    let mut unaccounted_busy_by_pool: Vec<u32> = vec![0; cfg.pools.len()];
+    for (idx, pool) in cfg.pools.iter().enumerate() {
         let mine: Vec<&Worker> = workers.iter().filter(|w| w.pool.is_some_and(|pl| pl.name == pool.name)).collect();
         let count = |ph: Phase| mine.iter().filter(|w| w.phase == ph).count() as u32;
         let jobs = jobs_of(&pool.repo);
         let pool_jobs: Vec<&ForgeJob> =
             jobs.into_iter().flatten().filter(|j| cfg.job_matches(pool, &j.labels)).collect();
         let queued = jobs.map(|_| pool_jobs.iter().filter(|j| j.status == "queued").count() as u32);
+        let mine_names: HashSet<&str> = mine.iter().map(|w| w.unit.name.full.as_str()).collect();
+        let in_progress_on_pool = pool_jobs
+            .iter()
+            .filter(|j| j.status == "in_progress" && j.runner_name.as_deref().is_some_and(|n| mine_names.contains(n)))
+            .count() as u32;
         let others = foreign.get(&pool.kind).copied().unwrap_or(0);
+        let busy_count = count(Phase::Busy);
+        let unaccounted_busy = busy_count.saturating_sub(in_progress_on_pool);
+        unaccounted_busy_by_pool[idx] = unaccounted_busy;
         let mut st = PoolStatus {
             pool: pool.name.clone(),
             repo: pool.repo.clone(),
             queued,
             starting: count(Phase::Starting),
             idle: count(Phase::Idle),
-            busy: count(Phase::Busy),
+            busy: busy_count,
             stopping: count(Phase::Stopping) + count(Phase::Doomed),
             others_of_kind: others,
             ..Default::default()
@@ -410,10 +421,11 @@ pub fn plan(cfg: &Config, obs: &Observation, mem: &mut Memory) -> Plan {
         }
 
         if pool.kind.is_local() {
-            if queued > 0 || st.busy > 0 {
+            let effective_queued = queued.saturating_sub(unaccounted_busy);
+            if effective_queued > 0 || st.busy > 0 {
                 mem.last_demand.insert(pool.name.clone(), now);
             }
-            let want = queued + pool.min_idle;
+            let want = effective_queued + pool.min_idle;
             let supply = st.starting + st.idle;
             if want > supply {
                 if let Some(&(n, until)) = mem.failures.get(&pool.name).filter(|f| f.1 > now) {
@@ -519,7 +531,11 @@ pub fn plan(cfg: &Config, obs: &Observation, mem: &mut Memory) -> Plan {
         for (idx, pool) in cfg.pools.iter().enumerate() {
             if pool.kind.is_local() {
                 let st = &p.pools[idx];
-                let absorbed = st.starting.saturating_add(st.idle).saturating_add(st.launch);
+                let absorbed = st
+                    .starting
+                    .saturating_add(st.idle)
+                    .saturating_add(st.launch)
+                    .saturating_add(unaccounted_busy_by_pool[idx]);
                 let key = (pool.repo.clone(), pool.label.to_ascii_lowercase());
                 *local_covered.entry(key).or_default() += absorbed;
             }
@@ -538,7 +554,7 @@ pub fn plan(cfg: &Config, obs: &Observation, mem: &mut Memory) -> Plan {
             };
             let key = (pool.repo.clone(), pool.label.to_ascii_lowercase());
             let absorbed = local_covered.get(&key).copied().unwrap_or(0);
-            let overflow_queued = queued.saturating_sub(absorbed);
+            let overflow_queued = queued.saturating_sub(absorbed).saturating_sub(unaccounted_busy_by_pool[idx]);
             let st = &mut p.pools[idx];
             if overflow_queued > 0 || st.busy > 0 {
                 mem.last_demand.insert(pool.name.clone(), now);
