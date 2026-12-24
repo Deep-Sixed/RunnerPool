@@ -66,12 +66,23 @@ All evidence below was verified on `LenovoP70` with zero modifications to produc
 
 ## Lightweight architecture audit (`AGENTS.md`)
 
-- **Release binary size (`cargo build --release --locked`):** `7.98 MiB` (`8,362,456 bytes`, target `< 10 MiB`).
+- **Release binary size (`cargo build --release --locked`):** `7.94 MiB` (`8,320,464 bytes`, target `< 10 MiB`).
+- **Measured daemon RSS during live qualification:** `10.0 MiB` idle (`10,236 KiB`), `10.2 MiB` post-load (`10,444 KiB`, target `< 20 MiB`).
 - **New Cargo dependencies:** `0` (`Cargo.toml` and `Cargo.lock` unchanged; reuses existing `reqwest`, `serde`, `tokio`, `rand`, `thiserror`).
 - **Extra persistent daemons / listening ports / external databases:** `0`.
 - **Host Python dependencies for `runnerpool-colab-worker`:** `0` (uses Python 3 standard library only; transient per-worker systemd unit exits when the job ends).
 - **Idle overhead when Colab is disabled (`[colab]` omitted):** `0` network calls, `0` resident state.
 - **Idle overhead when Colab is enabled and queue is empty:** 2 tiny JSON HTTPS GETs per poll (`assignments` + `ccu-info`), `0.00 CCU/hr` (`min_idle = 0`).
+
+## Live controller qualification (`Deep-Sixed/RunnerPool-Qualification`)
+
+Verified on `LenovoP70` with the compiled `runnerpoold` release binary, `controller/runnerpool`, and `controller/colab/runnerpool-colab-worker` (evidence saved outside the repo at `/home/jarvis/colab-t4-test/live_runnerpoold_qual.json`):
+
+- **`check-config` & `once` dry-run:** Passed (`rc=0`); verified strictly read-only (`state_file_created=false`, `state_dir_created=false`).
+- **Wave 1 (2 concurrent `synth` jobs packed on 1 Standard CPU runtime `m-s-usw1c6-1pebvzadp0k8r`):** Runs `51625883750` (`rp-c-p70q-cb-qw3c729s`) and `51625889611` (`rp-c-p70q-cb-uzmniepr`) both completed `conclusion=success` concurrently (`queue_s = 32–34 s`, `exec_s = 40 s`).
+- **Wave 2 (sequential job reusing the same warm runtime):** Run `51626116344` (`rp-c-p70q-cb-zwo74nlk`) reused `m-s-usw1c6-1pebvzadp0k8r` with zero new `/tun/m/assign` calls and completed `conclusion=success` with half the queue latency (`queue_s = 17 s`, `exec_s = 30 s`).
+- **Live idle retirement & automatic runtime drain:** Excess idle worker `rp-c-p70q-cb-tnzxvf8v` was cleanly deregistered and stopped via `Action::Retire`, and after `idle_drain_s = 30 s` with zero live workers the controller automatically executed `Action::DrainColabRuntime` (`0.37 s`).
+- **Post-run independent audit:** `0` Colab assignments (`count_consistent=true`, `rate_hourly=0.0`, balance `390.2579 → 390.2552` CCU), `0` GitHub runners, `0` systemd units, `0` leftover `.jit`/`.colab` files.
 
 ## Consequences & rollout
 
