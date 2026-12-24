@@ -67,7 +67,9 @@ The idle figures were measured on P70 on 2026-12-22: `run --dry-run` with 15 s p
 real GitHub API and the host's systemd, two pools, no jobs, over 180 s. CPU includes the
 `systemctl` calls it makes. The binary was the earlier test build installed there on
 2026-12-19, not current `main`; current `main` used 7.5 MiB in a local dry run without systemd.
-The size is that of a release build of `ea50e89`.
+The size is that of a release build of `ea50e89`. In service on P70 on 2026-12-23, `e2450ea` with
+one pool used 7 MB of memory and 0.07 % of one core over about two hours, including several
+worker launches.
 
 ## Investigation tracks
 
@@ -77,9 +79,9 @@ The size is that of a release build of `ea50e89`.
 | 2 | Compare runner services, rootless containers, VMs and microVMs | **Done for containers and Firecracker microVMs under WSL 2** ([ADR 0001](docs/adr/0001-worker-isolation-backend.md)); Windows-native virtualization not evaluated |
 | 3 | GitHub job events, ephemeral registration, just-in-time runner config | **Done**: single-use JIT runners, one label each, deleted after the job |
 | 4 | Bounded pool implementation and benchmarks | **Done** for containers (1–4 workers, [w1–w4](docs/benchmarks/)) and microVMs (single jobs, [micro-benchmarks](docs/benchmarks/)) |
-| 5 | Failure recovery, cancellation, credential lifetime, isolation, resource exhaustion | **Partly done**: cleanup, egress and credential handling verified; cancellation and exhaustion not systematically tested |
-| 6 | Integration with existing projects | **Not started**: waits for the gates below |
-| 7 | Rust controller service | **Merged**; start, restart and cleanup checked live on P70 with idle workers. Not in production ([status](#qualification-status)) |
+| 5 | Failure recovery, cancellation, credential lifetime, isolation, resource exhaustion | **Partly done**: cleanup, egress and credential handling verified; cancellation and controller restart verified with real jobs; a host restart during a job and exhaustion not tested |
+| 6 | Integration with existing projects | **Started**: Dreaming's CI runs on RunnerPool ([status](#qualification-status)); one repository per host until multi-repository support exists |
+| 7 | Rust controller service | **Merged**; in production on P70 for one repository, Dreaming, since 2026-12-24 ([status](#qualification-status)) |
 
 ## Security boundaries
 
@@ -87,9 +89,10 @@ Public-repository code must be treated as potentially untrusted. Do not execute 
 
 ## Qualification status
 
-**As of 2026-12-22.** The Rust controller is merged into `main` but is not running as a service
-on any host. Production runner routing is unchanged, and production activation has not been
-authorized.
+**As of 2026-12-24.** The Rust controller runs as a systemd service on P70 and serves the CI of
+one private repository, Dreaming, with the owner's approval: at most one container worker, 3 CPUs,
+5 GiB, none kept idle. OmniLink's production CI still uses its own runner. No other repository
+is authorized.
 
 | Check | Host | Status | Evidence / limitation |
 |---|---|---|---|
@@ -98,7 +101,13 @@ authorized.
 | MicroVM lifecycle | P70 | **Passed** 2026-12-21 | Same revision and steps: one VM admitted by the memory check, online in 15 s, adopted, retired with nothing left behind. The VM was idle; admission under memory pressure was not tested. |
 | Real job in a container | Friday | **Passed** 2026-12-20 | OmniLink workflow [#50587508825](https://github.com/Deep-Sixed/OmniLink/actions/runs/50587508825), 1,171 tests, on the earlier controller from PR #5. |
 | MicroVMs | Friday | **Blocked** | AppArmor denied the required unprivileged user namespace. Its restrictions were kept. |
-| Production activation | All | **Not authorized** | P70 was restored to its earlier state after the checks. |
+| Dry run | P70 | **Passed** 2026-12-23 | Revision `e2450ea`, as for every row below: one worker planned for a real queued job, nothing started. |
+| Provisioning and real CI | P70 | **Passed** 2026-12-23 | Dreaming run [51424418118](https://github.com/Deep-Sixed/Dreaming/actions/runs/51424418118): worker started by the service, 145 tests, 0 skipped. The kernel limits on the container were 3 CPUs and 5 GiB. |
+| Controller restart during a job | P70 | **Passed** 2026-12-23 | `systemctl restart`, then SIGKILL: the worker process was unchanged, the controller adopted it both times, and run [51424864992](https://github.com/Deep-Sixed/Dreaming/actions/runs/51424864992) passed. |
+| Cancellation | P70 | **Passed** 2026-12-23 | During a job ([51425169156](https://github.com/Deep-Sixed/Dreaming/actions/runs/51425169156)): the worker exited by itself. Before pickup ([51446042758](https://github.com/Deep-Sixed/Dreaming/actions/runs/51446042758)): the idle worker was deregistered and stopped after the 300 s idle timeout. |
+| Start after a host restart | P70 | **Passed** 2026-12-24 | Windows restarted with no Dreaming job running. The controller was up about 50 s after boot, started by the boot task without a sign-in; run [51533830002](https://github.com/Deep-Sixed/Dreaming/actions/runs/51533830002) then passed. |
+| Cleanup | P70 | **Passed** | No worker unit, container or credential file left after any of these runs. |
+| Production activation | P70, Dreaming only | **Authorized** 2026-12-23 | Active since 2026-12-24. Every other repository: not authorized. |
 
 Historical P70 backend and benchmark evidence is recorded in the [Phase 1 log](docs/phase-1-log.md),
 [Phase 1E](docs/phase-1e-firecracker.md) and [benchmarks](docs/benchmarks/). They
@@ -125,13 +134,18 @@ egress blocking for both uids; concurrency 1–4; CPU, memory and disk micro-ben
 **Decision:** [ADR 0001](docs/adr/0001-worker-isolation-backend.md) (accepted):
 containers for trusted CI, microVMs for untrusted or higher-risk work.
 
-**Remaining gates before production use:**
+**Remaining gates before wider production use:**
 
 - Untrusted public pull requests stay on GitHub-hosted runners until the owner decides
   otherwise.
 - Moving OmniLink's production CI onto RunnerPool needs the owner's approval.
-- The merged controller has not yet run a real job. Cancellation and host/controller restarts
-  during active jobs need further qualification.
+- One host serves one repository: each controller handles a single repository and holds a
+  host-wide launcher lock. Supporting several repositories from one controller, under a shared
+  host budget, is the next development priority.
+- The Dreaming service uses a container-only copy of `controller/runnerpool` with its own file
+  paths, kept on P70 and not in this repository. Multi-repository support should replace it.
+- A host restart during an active job, and microVM workers running real jobs under this
+  controller, are not yet qualified.
 - Firecracker memory admission has allowed one VM live; refusing VMs under memory pressure is
   covered only by automated tests, which do not establish safe VM capacity on a host.
 
