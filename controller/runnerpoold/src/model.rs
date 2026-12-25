@@ -66,6 +66,33 @@ impl ColabShape {
     pub fn from_machine_shape(code: u32) -> ColabShape {
         if code == 1 { ColabShape::HighMem } else { ColabShape::Standard }
     }
+
+    /// Published Google Colab hourly compute-unit consumption rate for this CPU shape.
+    pub fn hourly_rate_ccu(self) -> f64 {
+        match self {
+            ColabShape::Standard => 0.08,
+            ColabShape::HighMem => 0.26,
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<ColabShape> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "standard" => Some(ColabShape::Standard),
+            "highmem" | "high_mem" | "high-ram" | "high_ram" => Some(ColabShape::HighMem),
+            _ => None,
+        }
+    }
+
+    /// Infers CPU shape from Colab's endpoint naming convention (`m-hm-*` vs `m-s-*`).
+    pub fn infer_from_endpoint(endpoint: &str) -> Option<ColabShape> {
+        if endpoint.starts_with("m-hm-") {
+            Some(ColabShape::HighMem)
+        } else if endpoint.starts_with("m-s-") {
+            Some(ColabShape::Standard)
+        } else {
+            None
+        }
+    }
 }
 
 /// A RunnerPool worker name. The same string is the systemd unit (`<name>.service`), the

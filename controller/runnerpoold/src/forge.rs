@@ -85,14 +85,18 @@ struct ApiJob {
     status: String,
     labels: Vec<String>,
     runner_name: Option<String>,
+    #[serde(default)]
+    created_at: Option<DateTime<Utc>>,
     started_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForgeJob {
+    pub run_id: Option<u64>,
     pub status: String,
     pub labels: Vec<String>,
     pub runner_name: Option<String>,
+    pub created_at: Option<DateTime<Utc>>,
     pub started_at: Option<DateTime<Utc>>,
 }
 #[derive(Deserialize)]
@@ -180,9 +184,11 @@ impl Forge for GitHub {
                     })
                     .await?;
                 jobs_out.extend(jobs.into_iter().map(|j| ForgeJob {
+                    run_id: Some(run.id),
                     status: j.status,
                     labels: j.labels,
                     runner_name: j.runner_name,
+                    created_at: j.created_at,
                     started_at: j.started_at,
                 }));
             }

@@ -11,6 +11,10 @@ use runnerpoold::controller::{Controller, Outcome, SystemClock};
 use runnerpoold::forge::GitHub;
 use runnerpoold::model::Secret;
 use runnerpoold::security::{lock_host_launcher, lock_instance, read_root_secret};
+use runnerpoold::usage::{
+    UsageQuery, UsageWindow, build_report, default_unit_for_config, fetch_live_ccu, format_text, read_log_lines,
+    resolve_window,
+};
 
 /// RunnerPool controller: keeps disposable GitHub Actions workers matched to queued jobs.
 #[derive(Parser)]
@@ -37,6 +41,36 @@ enum Cmd {
     },
     /// Validate the config file and exit.
     CheckConfig,
+    /// On-demand Colab usage and cost report from existing systemd journal logs.
+    Usage {
+        /// Report usage since local midnight today.
+        #[arg(long, conflicts_with_all = ["month", "since"])]
+        today: bool,
+        /// Report usage since the 1st of the current local month.
+        #[arg(long, conflicts_with_all = ["today", "since"])]
+        month: bool,
+        /// Custom journalctl --since window (e.g. "7 days ago" or "2026-12-24 00:00:00").
+        #[arg(long, conflicts_with_all = ["today", "month"])]
+        since: Option<String>,
+        /// Filter by repository (full "owner/name" or short repo name, case-insensitive).
+        #[arg(long)]
+        repo: Option<String>,
+        /// Emit machine-readable JSON instead of a formatted table.
+        #[arg(long)]
+        json: bool,
+        /// Systemd unit to query with journalctl (defaults to runnerpoold-<config-stem>.service).
+        #[arg(long)]
+        unit: Option<String>,
+        /// Read log lines from a plain text file instead of running journalctl.
+        #[arg(long)]
+        journal_file: Option<PathBuf>,
+        /// Skip querying Google Colab for live balance and consumption rate.
+        #[arg(long)]
+        no_live: bool,
+        /// Override jobs-per-workflow used to estimate remaining workflow capacity.
+        #[arg(long)]
+        jobs_per_workflow: Option<f64>,
+    },
 }
 
 fn controller(cfg: Config) -> Result<Controller<GitHub, Systemd, SystemClock>> {
@@ -121,6 +155,35 @@ async fn main() -> Result<()> {
                     Outcome::Failed(w) => format!("FAILED: {w}"),
                 });
                 println!("action: {a:?} -> {o}");
+            }
+        }
+        Cmd::Usage { today, month, since, repo, json, unit, journal_file, no_live, jobs_per_workflow } => {
+            let window = if today {
+                UsageWindow::Today
+            } else if month {
+                UsageWindow::Month
+            } else if let Some(s) = since {
+                UsageWindow::Since(s)
+            } else {
+                UsageWindow::All
+            };
+            let bounds = resolve_window(&window);
+            let unit_name = unit.unwrap_or_else(|| default_unit_for_config(&cli.config));
+            let query = UsageQuery {
+                window,
+                unit: unit_name,
+                repo_filter: repo,
+                jobs_per_workflow_override: jobs_per_workflow,
+                include_live: !no_live,
+                journal_file,
+            };
+            let lines = read_log_lines(&query, bounds.since.as_deref()).await?;
+            let live_ccu = if query.include_live { fetch_live_ccu(&cfg).await } else { Ok(None) };
+            let report = build_report(&lines, &cfg, live_ccu, &query, bounds);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", format_text(&report));
             }
         }
         Cmd::Run { dry_run } => {
