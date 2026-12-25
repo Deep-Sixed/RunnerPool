@@ -567,15 +567,15 @@ pub fn build_report(
                     let calc_ccu = kv
                         .get("calc_ccu")
                         .and_then(|s| s.parse::<f64>().ok())
-                        .unwrap_or_else(|| (total_s as f64 / 3600.0) * rate);
+                        .unwrap_or((total_s as f64 / 3600.0) * rate);
                     let active_ccu = kv
                         .get("active_ccu")
                         .and_then(|s| s.parse::<f64>().ok())
-                        .unwrap_or_else(|| (active_s as f64 / 3600.0) * rate);
+                        .unwrap_or((active_s as f64 / 3600.0) * rate);
                     let idle_ccu = kv
                         .get("idle_ccu")
                         .and_then(|s| s.parse::<f64>().ok())
-                        .unwrap_or_else(|| (idle_s as f64 / 3600.0) * rate);
+                        .unwrap_or((idle_s as f64 / 3600.0) * rate);
 
                     if repo_matches(&repo, query.repo_filter.as_deref()) {
                         structured_runtimes += 1;
