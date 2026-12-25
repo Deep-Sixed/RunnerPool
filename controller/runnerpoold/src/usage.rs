@@ -641,11 +641,8 @@ pub fn build_report(
                         .get("idle_s")
                         .and_then(|s| s.parse::<u64>().ok())
                         .unwrap_or_else(|| total_s.saturating_sub(active_s));
-                    let workers = kv
-                        .get("workers")
-                        .or_else(|| kv.get("jobs"))
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(0);
+                    let workers =
+                        kv.get("workers").or_else(|| kv.get("jobs")).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
                     let rate = kv
                         .get("rate_ccu_hr")
                         .and_then(|s| s.parse::<f64>().ok())
@@ -858,8 +855,7 @@ pub fn build_report(
         };
         let avg_ccu_per_worker =
             if workers_provisioned > 0 { Some(round6(b.total_ccu / workers_provisioned as f64)) } else { None };
-        let avg_ccu_per_job =
-            if jobs_completed > 0 { Some(round6(b.total_ccu / jobs_completed as f64)) } else { None };
+        let avg_ccu_per_job = if jobs_completed > 0 { Some(round6(b.total_ccu / jobs_completed as f64)) } else { None };
 
         tot_assigned += b.runtimes_assigned;
         tot_released += b.runtimes_released;
