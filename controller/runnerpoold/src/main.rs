@@ -92,6 +92,7 @@ enum JobCmd {
         /// Stop the job after this long.
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..=1440))]
         max_minutes: u64,
+        /// The script's path, or `-` to read it from standard input.
         script: PathBuf,
         /// Passed to the script.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]

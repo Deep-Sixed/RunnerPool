@@ -79,6 +79,22 @@ pub fn parse_gpu(gpu: &str) -> Result<String> {
     Ok(gpu)
 }
 
+/// The script's name and content. `-` is standard input, for callers on another machine.
+fn read_script(script: &Path) -> Result<(String, Vec<u8>)> {
+    let (name, input): (_, Box<dyn Read>) = if script == Path::new("-") {
+        ("stdin.py", Box::new(std::io::stdin()))
+    } else {
+        let file = std::fs::File::open(script).with_context(|| format!("opening {}", script.display()))?;
+        (script.file_name().and_then(|n| n.to_str()).context("script needs a file name")?, Box::new(file))
+    };
+    let mut body = Vec::new();
+    input.take(MAX_SCRIPT_BYTES + 1).read_to_end(&mut body).with_context(|| format!("reading {}", script.display()))?;
+    if body.is_empty() || body.len() as u64 > MAX_SCRIPT_BYTES {
+        bail!("{}: the script must be 1 byte to {} MiB", script.display(), MAX_SCRIPT_BYTES >> 20);
+    }
+    Ok((name.to_string(), body))
+}
+
 fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
@@ -260,13 +276,7 @@ impl Jobs {
         script: &Path,
         args: Vec<String>,
     ) -> Result<i32> {
-        let mut body = Vec::new();
-        let file = std::fs::File::open(script).with_context(|| format!("opening {}", script.display()))?;
-        file.take(MAX_SCRIPT_BYTES + 1).read_to_end(&mut body)?;
-        if body.len() as u64 > MAX_SCRIPT_BYTES {
-            bail!("{} is larger than {} MiB", script.display(), MAX_SCRIPT_BYTES >> 20);
-        }
-        let script_name = script.file_name().and_then(|n| n.to_str()).context("script needs a file name")?.to_string();
+        let (script_name, body) = read_script(script)?;
         if let Err(e) = self.sweep().await {
             say!("job: sweeping earlier jobs: {e:#}");
         }
@@ -455,5 +465,22 @@ impl Jobs {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scripts_are_named_and_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a b.py");
+        std::fs::write(&path, "x").unwrap();
+        assert_eq!(read_script(&path).unwrap(), ("a b.py".into(), b"x".to_vec()));
+        std::fs::write(&path, vec![b'x'; MAX_SCRIPT_BYTES as usize + 1]).unwrap();
+        assert!(read_script(&path).is_err());
+        std::fs::write(&path, "").unwrap();
+        assert!(read_script(&path).is_err());
     }
 }

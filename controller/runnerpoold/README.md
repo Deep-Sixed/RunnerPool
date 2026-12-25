@@ -133,7 +133,8 @@ sudo runnerpoold job run --gpu T4 --max-minutes 30 script.py --script-args
 `--gpu` for a CPU runtime; `--high-mem` asks for the larger machine. Script output goes to stdout,
 messages to stderr, and the exit code is the script's. `job list` shows jobs, `job sweep` releases
 leftovers. Files the script writes stay on the runtime and are lost with it, so print results or
-upload them from the script. Another program uses it by running this command.
+upload them from the script. Another program uses it by running this
+command, with `-` as the script to send it on standard input, for example over SSH.
 
 What it guarantees is that the runtime is released:
 
