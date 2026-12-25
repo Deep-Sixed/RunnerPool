@@ -85,8 +85,9 @@ pub fn resolve_window(window: &UsageWindow) -> WindowBounds {
 /// Reads log lines on demand from either a local file or `journalctl -u <unit>`.
 pub async fn read_log_lines(query: &UsageQuery, since_arg: Option<&str>) -> Result<Vec<String>> {
     if let Some(path) = &query.journal_file {
-        let content =
-            tokio::fs::read_to_string(path).await.with_context(|| format!("reading journal file {}", path.display()))?;
+        let content = tokio::fs::read_to_string(path)
+            .await
+            .with_context(|| format!("reading journal file {}", path.display()))?;
         return Ok(content.lines().map(str::to_string).collect());
     }
     let mut cmd = Command::new("journalctl");
@@ -1090,10 +1091,7 @@ workers_per_runtime = 1
     #[test]
     fn default_unit_derives_from_config_stem() {
         assert_eq!(default_unit_for_config(Path::new("/etc/runnerpool/runnerpoold.toml")), "runnerpoold.service");
-        assert_eq!(
-            default_unit_for_config(Path::new("/etc/runnerpool/dreaming.toml")),
-            "runnerpoold-dreaming.service"
-        );
+        assert_eq!(default_unit_for_config(Path::new("/etc/runnerpool/dreaming.toml")), "runnerpoold-dreaming.service");
     }
 
     #[test]
@@ -1115,18 +1113,8 @@ workers_per_runtime = 1
             r#"2026-12-25T04:33:05.000000+0000 omnilink-ci runnerpoold[1]: 2026-12-25T04:33:05Z INFO colab_usage event="balance" balance_ccu="389.3400" rate_ccu_hr="0.0000" active_assignments=0 owned_runtimes=0 foreign_assignments=0"#.into(),
         ];
 
-        let live = Ok(Some(CcuInfo {
-            current_balance: 389.34,
-            consumption_rate_hourly: 0.0,
-            assignments_count: 0,
-        }));
-        let report = build_report(
-            &lines,
-            &cfg,
-            live,
-            &base_query(None),
-            bounds("today", Some("2026-12-25 00:00:00")),
-        );
+        let live = Ok(Some(CcuInfo { current_balance: 389.34, consumption_rate_hourly: 0.0, assignments_count: 0 }));
+        let report = build_report(&lines, &cfg, live, &base_query(None), bounds("today", Some("2026-12-25 00:00:00")));
 
         // Google-reported balance is distinct from calculated spend.
         assert_eq!(report.google_reported.current_balance_ccu, Some(389.34));
@@ -1156,12 +1144,7 @@ workers_per_runtime = 1
         assert_eq!(wait.max_s, 620);
 
         // Remaining capacity preserves 50-credit reserve and infers 2 jobs/workflow for OmniLink run 1001.
-        let ol_cap = report
-            .calculated
-            .remaining_capacity
-            .iter()
-            .find(|c| c.repo == "Deep-Sixed/OmniLink")
-            .unwrap();
+        let ol_cap = report.calculated.remaining_capacity.iter().find(|c| c.repo == "Deep-Sixed/OmniLink").unwrap();
         assert_eq!(ol_cap.jobs_per_workflow, 2.0);
         assert_eq!(ol_cap.jobs_per_workflow_source, "observed");
         assert_eq!(ol_cap.reserve_preserved_ccu, 50.0);
