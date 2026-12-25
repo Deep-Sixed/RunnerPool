@@ -305,9 +305,7 @@ impl BucketAccum {
     fn matched_completed_jobs(&self) -> u64 {
         self.completed_job_workers
             .iter()
-            .filter(|w| {
-                self.worker_endpoint.get(*w).is_some_and(|ep| self.released_structured_endpoints.contains(ep))
-            })
+            .filter(|w| self.worker_endpoint.get(*w).is_some_and(|ep| self.released_structured_endpoints.contains(ep)))
             .count() as u64
     }
 
