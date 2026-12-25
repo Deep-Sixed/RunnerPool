@@ -531,8 +531,8 @@ struct PersistedRuntime {
     last_active_at: u64,
     max_workers: u32,
     workers: Vec<String>,
-    #[serde(default)]
-    jobs_served: u32,
+    #[serde(default, alias = "jobs_served")]
+    workers_provisioned: u32,
     #[serde(default)]
     active_s: u64,
     #[serde(default)]
@@ -570,7 +570,7 @@ fn log_runtime_released(rt: &PersistedRuntime, now: u64, reason: &str) {
         total_s,
         active_s,
         idle_s,
-        jobs = rt.jobs_served,
+        workers = rt.workers_provisioned,
         calc_ccu = format!("{calc_ccu:.6}"),
         active_ccu = format!("{active_ccu:.6}"),
         idle_ccu = format!("{idle_ccu:.6}"),
@@ -878,7 +878,7 @@ impl ColabManager {
             }
             state.runtimes[idx].workers.push(worker_name.to_string());
             state.runtimes[idx].worker_started_at.insert(worker_name.to_string(), now);
-            state.runtimes[idx].jobs_served = state.runtimes[idx].jobs_served.saturating_add(1);
+            state.runtimes[idx].workers_provisioned = state.runtimes[idx].workers_provisioned.saturating_add(1);
             if state.runtimes[idx].busy_since.is_none() {
                 state.runtimes[idx].busy_since = Some(now);
             }
@@ -906,7 +906,7 @@ impl ColabManager {
                 last_active_at: now,
                 max_workers,
                 workers: vec![worker_name.to_string()],
-                jobs_served: 1,
+                workers_provisioned: 1,
                 active_s: 0,
                 busy_since: Some(now),
                 worker_started_at,
@@ -938,7 +938,7 @@ impl ColabManager {
                                 last_active_at: 0,
                                 max_workers,
                                 workers: Vec::new(),
-                                jobs_served: 0,
+                                workers_provisioned: 0,
                                 active_s: 0,
                                 busy_since: None,
                                 worker_started_at: HashMap::new(),
@@ -1001,7 +1001,7 @@ impl ColabManager {
             rt.workers.retain(|w| w != worker_name);
             if rt.workers.len() != before {
                 rt.worker_started_at.remove(worker_name);
-                rt.jobs_served = rt.jobs_served.saturating_sub(1);
+                rt.workers_provisioned = rt.workers_provisioned.saturating_sub(1);
                 if rt.workers.is_empty() {
                     rt.busy_since = None;
                 }

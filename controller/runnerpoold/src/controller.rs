@@ -38,10 +38,21 @@ pub struct Pass {
     pub outcomes: Vec<Outcome>,
 }
 
+#[derive(Debug, Clone)]
+struct ObservedJob {
+    pool: String,
+    repo: String,
+    kind: &'static str,
+    shape: &'static str,
+    run_id: u64,
+    started_at_unix: u64,
+}
+
 #[derive(Debug, Default)]
 struct UsageObserver {
     last_balance: Option<(f64, f64, u32)>,
     logged_jobs: HashSet<String>,
+    active_jobs: HashMap<String, ObservedJob>,
 }
 
 impl UsageObserver {
@@ -70,9 +81,10 @@ impl UsageObserver {
             }
         }
 
-        let mut active_workers: HashSet<String> = HashSet::new();
+        let mut all_active_workers: HashSet<String> = HashSet::new();
         for (repo, state) in &obs.repos {
             let Some(jobs) = &state.jobs else { continue };
+            let mut repo_in_progress: HashSet<String> = HashSet::new();
             for job in jobs {
                 if job.status != "in_progress" {
                     continue;
@@ -81,7 +93,19 @@ impl UsageObserver {
                 let Some(parsed) = WorkerName::parse(runner_name) else { continue };
                 let Some(pool_name) = parsed.owned_pool(&cfg.instance) else { continue };
                 let Some(pool) = cfg.pool(pool_name) else { continue };
-                active_workers.insert(runner_name.clone());
+                repo_in_progress.insert(runner_name.clone());
+                all_active_workers.insert(runner_name.clone());
+                let shape = if pool.kind == Kind::Colab { pool.colab_shape().as_str() } else { "local" };
+                let run_id = job.run_id.unwrap_or(0);
+                let started_at_unix = job.started_at.map_or(obs.now, |s| s.timestamp().max(0) as u64);
+                self.active_jobs.entry(runner_name.clone()).or_insert(ObservedJob {
+                    pool: pool.name.clone(),
+                    repo: repo.clone(),
+                    kind: pool.kind.as_str(),
+                    shape,
+                    run_id,
+                    started_at_unix,
+                });
                 if !self.logged_jobs.insert(runner_name.clone()) {
                     continue;
                 }
@@ -89,8 +113,6 @@ impl UsageObserver {
                     (Some(c), Some(s)) => (s - c).num_seconds().max(0),
                     _ => -1,
                 };
-                let shape = if pool.kind == Kind::Colab { pool.colab_shape().as_str() } else { "local" };
-                let run_id = job.run_id.unwrap_or(0);
                 info!(
                     target: "runnerpoold::usage",
                     event = "job_started",
@@ -104,9 +126,33 @@ impl UsageObserver {
                     "colab_usage"
                 );
             }
+            // Only emit job_completed when this repo's job list is known (unknown != empty).
+            let finished: Vec<String> = self
+                .active_jobs
+                .iter()
+                .filter(|(w, oj)| oj.repo == *repo && !repo_in_progress.contains(*w))
+                .map(|(w, _)| w.clone())
+                .collect();
+            for worker in finished {
+                if let Some(oj) = self.active_jobs.remove(&worker) {
+                    let duration_s = obs.now.saturating_sub(oj.started_at_unix);
+                    info!(
+                        target: "runnerpoold::usage",
+                        event = "job_completed",
+                        worker = %worker,
+                        pool = %oj.pool,
+                        repo = %oj.repo,
+                        kind = oj.kind,
+                        shape = oj.shape,
+                        run_id = oj.run_id,
+                        duration_s,
+                        "colab_usage"
+                    );
+                }
+            }
         }
         if self.logged_jobs.len() > 256 {
-            self.logged_jobs.retain(|w| active_workers.contains(w));
+            self.logged_jobs.retain(|w| all_active_workers.contains(w));
         }
     }
 }
