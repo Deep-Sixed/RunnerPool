@@ -72,10 +72,12 @@ unknown, so nothing is started or stopped until it resets.
 | `src/forge.rs` | `Forge` trait (job source and runner registry) and the GitHub REST client |
 | `src/backend.rs` | `Backend` trait and the systemd + launcher implementation |
 | `src/colab.rs` | Optional Google Colab Tunnel API client, OAuth2 refresh, and durable runtime manager |
+| `src/job.rs` | Optional standalone Colab jobs (`runnerpoold job`) |
 | `src/config.rs` | TOML config and its validation |
 | `src/model.rs` | Worker names, units, runners, secrets |
 | `tests/scenarios.rs` | End-to-end scenarios: fake GitHub over HTTP, simulated host |
 | `tests/multi_repo.rs` | The same with several repositories |
+| `tests/job.rs` | Standalone jobs: finding, releasing and never touching other runtimes |
 | `tests/colab.rs` | Local-first overflow, runtime reuse/drain, CCU floor, and throttle circuit-breaker scenarios |
 
 A second job source (QuorumGit) implements `Forge`; another worker backend implements
@@ -117,6 +119,49 @@ local containers/microVMs are saturated ([ADR 0003](../../docs/adr/0003-colab-cp
   strict positive `min_compute_units` balance floor, fail-closed `unknown != empty` inventory
   check, durable `0600` owned-endpoint state (personal browser sessions are never touched),
   and host-only `0400`/`0600` Google OAuth2 credentials that never enter worker units or VMs.
+
+## Standalone Colab jobs
+
+Runs one Python script on a Colab GPU or CPU runtime of its own, with no GitHub workflow, pool or
+queue. It uses the `[colab]` section of the config, needs no colab pool, and works whether or not the controller is running:
+
+```bash
+sudo runnerpoold job run --gpu T4 --max-minutes 30 script.py --script-args
+```
+
+(`runnerpoold run` is already the controller's service command, hence `job run`.) Leave out
+`--gpu` for a CPU runtime; `--high-mem` asks for the larger machine. Script output goes to stdout,
+messages to stderr, and the exit code is the script's. `job list` shows jobs, `job sweep` releases
+leftovers. Files the script writes stay on the runtime and are lost with it, so print results or
+upload them from the script. Another program uses it by running this command.
+
+What it guarantees is that the runtime is released:
+
+- Each job is a transient systemd unit whose `ExecStopPost` releases the runtime however the job
+  ended, and whose `RuntimeMaxSec` is `--max-minutes`.
+- Its notebook id is saved before the request, so a runtime granted just as the job died is found.
+- The runtime releases itself 5 minutes after the limit if this host is down by then. That timer
+  starts with the script, so a host crash between the grant and the script's start relies on `job sweep`
+  or the next job.
+- A release counts only once Colab stops listing the runtime. Until then the record is kept and
+  the command fails.
+
+Limits:
+
+- It runs as root, because the Google credential and systemd units are root's. Only the runtime's
+  short-lived proxy token reaches the job's unit; the script never sees either.
+- `min_compute_units` applies when a job starts. The controller's `max_runtimes` does not, but the
+  account's own limit does: a job can take the slot the controller wanted, which then pauses for
+  `throttle_cooldown_s`.
+- The controller counts a job's runtime as foreign and never releases it.
+
+`runnerpoold usage` lists standalone jobs beside the pools and adds up both. A job's hourly rate is
+the rise Colab reported when its runtime was added. If something else started or stopped at that
+moment the rate is unknown; a GPU job is then listed without a cost.
+
+Cost against the [resource targets](../../README.md#lightweight-architecture-constraint): no new
+crate, daemon, port or resident process, and nothing at all while no job runs. The release binary
+grows by 0.16 MiB, to 8.35 MiB.
 
 ## Build and test
 

@@ -9,7 +9,8 @@ use runnerpoold::colab::{AuthorizedUserCreds, ColabManager};
 use runnerpoold::config::Config;
 use runnerpoold::controller::{Controller, Outcome, SystemClock};
 use runnerpoold::forge::GitHub;
-use runnerpoold::model::Secret;
+use runnerpoold::job::{Jobs, parse_gpu};
+use runnerpoold::model::{ColabShape, Secret};
 use runnerpoold::security::{lock_host_launcher, lock_instance, read_root_secret};
 use runnerpoold::usage::{
     UsageQuery, UsageWindow, build_report, default_unit_for_config, fetch_live_ccu, format_text, read_log_lines,
@@ -71,6 +72,39 @@ enum Cmd {
         #[arg(long)]
         jobs_per_workflow: Option<f64>,
     },
+    /// Run a script on a Colab runtime of its own, without GitHub.
+    Job {
+        #[command(subcommand)]
+        cmd: JobCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum JobCmd {
+    /// Run a Python script and release the runtime when it ends, however it ends.
+    Run {
+        /// T4, L4, A100, ... Leave out for a CPU runtime.
+        #[arg(long, value_parser = parse_gpu)]
+        gpu: Option<String>,
+        /// Ask for the high-memory machine shape.
+        #[arg(long)]
+        high_mem: bool,
+        /// Stop the job after this long.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=1440))]
+        max_minutes: u64,
+        script: PathBuf,
+        /// Passed to the script.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// List jobs that are running or were left over.
+    List,
+    /// Release runtimes of jobs that are no longer running.
+    Sweep,
+    #[command(hide = true)]
+    Exec { name: String },
+    #[command(hide = true)]
+    Release { name: String },
 }
 
 fn controller(cfg: Config) -> Result<Controller<GitHub, Systemd, SystemClock>> {
@@ -117,6 +151,20 @@ async fn main() -> Result<()> {
                 cfg.pools.len(),
                 cfg.repos().join(", ")
             );
+        }
+        Cmd::Job { cmd } => {
+            let jobs = Jobs::new(cfg, &cli.config)?;
+            let code = match cmd {
+                JobCmd::Run { gpu, high_mem, max_minutes, script, args } => {
+                    let shape = if high_mem { ColabShape::HighMem } else { ColabShape::Standard };
+                    jobs.run(gpu, shape, max_minutes, &script, args).await?
+                }
+                JobCmd::Exec { name } => jobs.exec(&name).await?,
+                JobCmd::Release { name } => jobs.release(&name).await.map(|()| 0)?,
+                JobCmd::Sweep => jobs.sweep().await.map(|()| 0)?,
+                JobCmd::List => jobs.print_list().await.map(|()| 0)?,
+            };
+            std::process::exit(code);
         }
         Cmd::Once { apply } => {
             let _locks = if apply {
