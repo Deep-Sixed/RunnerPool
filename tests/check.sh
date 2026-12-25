@@ -57,21 +57,63 @@ grep -q 'refused: egress table inet runnerpool does not cover uid 2003' controll
 if grep -nE '(--jitconfig|Runner.Listener run --)' controller/runnerpool controller/firecracker/* controller/colab/* | grep -v '^\s*#'; then
   bad "JIT config passed on a command line"; else ok "no JIT config on a command line"; fi
 
-# 6b. Colab worker helper and its generated remote Python script compile cleanly with stdlib python3.
+# 6b. Colab worker helper and its generated remote Python script compile cleanly with stdlib python3,
+# and its stdlib RFC 6455 WebSocket keep-alive handles ping/pong frames cleanly.
 if python3 -B -c "
-import importlib.machinery, importlib.util, py_compile
+import base64, hashlib, importlib.machinery, importlib.util, py_compile, socket, threading
 py_compile.compile('controller/colab/runnerpool-colab-worker', cfile='$tmp/colab-worker.pyc', doraise=True)
 loader = importlib.machinery.SourceFileLoader('colab_worker', 'controller/colab/runnerpool-colab-worker')
 spec = importlib.util.spec_from_loader('colab_worker', loader)
 mod = importlib.util.module_from_spec(spec)
 loader.exec_module(mod)
+assert mod.WS_KEEPALIVE_INTERVAL_S == 30.0
 for mw in (1, 2):
     code = mod.build_remote_worker_script('rp-w1', '2.339.1', 'ZmFrZQ==', mw)
     compile(code, f'<remote-{mw}>', 'exec')
+
+srv = socket.socket()
+srv.bind(('127.0.0.1', 0))
+srv.listen(1)
+port = srv.getsockname()[1]
+seen_ping = []
+
+def serve():
+    conn, _ = srv.accept()
+    try:
+        req = b''
+        while b'\r\n\r\n' not in req:
+            req += conn.recv(4096)
+        key = [l.split(':', 1)[1].strip() for l in req.decode().split('\r\n') if l.lower().startswith('sec-websocket-key:')][0]
+        acc = base64.b64encode(hashlib.sha1((key + mod.WS_GUID).encode()).digest()).decode()
+        conn.sendall(f'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n'.encode())
+        # Read client ping frame (FIN=1, opcode=0x9, masked) and reply with pong (0xA) + text frame (0x1).
+        b1, b2 = conn.recv(2)
+        ln = b2 & 0x7F
+        mask = conn.recv(4)
+        payload = bytes(b ^ mask[i & 3] for i, b in enumerate(conn.recv(ln)))
+        seen_ping.append((b1 & 0x0F, payload))
+        conn.sendall(bytes([0x8A, len(payload)]) + payload)
+        msg = b'ok'
+        conn.sendall(bytes([0x81, len(msg)]) + msg)
+    finally:
+        conn.close()
+        srv.close()
+
+t = threading.Thread(target=serve, daemon=True)
+t.start()
+ws = mod.SimpleWebSocket.connect(f'ws://127.0.0.1:{port}/test', {})
+try:
+    ws.send_ping(b'rp')
+    assert ws.recv_text(timeout=2.0) == 'ok'
+    assert ws.pong_seen is True
+finally:
+    ws.close()
+t.join(timeout=2.0)
+assert seen_ping == [(0x9, b'rp')], seen_ping
 "; then
-  ok "syntax controller/colab/runnerpool-colab-worker (host + remote)"
+  ok "syntax & WebSocket keep-alive controller/colab/runnerpool-colab-worker"
 else
-  bad "syntax controller/colab/runnerpool-colab-worker (host + remote)"
+  bad "syntax & WebSocket keep-alive controller/colab/runnerpool-colab-worker"
 fi
 
 # 7. Both controller and legacy Bash JIT registrations carry the configured capability labels.
