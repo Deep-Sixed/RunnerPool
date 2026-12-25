@@ -137,8 +137,9 @@ upload them from the script. Another program uses it by running this command.
 
 What it guarantees is that the runtime is released:
 
-- Each job is a transient systemd unit whose `ExecStopPost` releases the runtime however the job
-  ended, and whose `RuntimeMaxSec` is `--max-minutes`.
+- Each job is a transient systemd unit whose `ExecStopPost` releases the runtime when the job ends,
+  and whose `RuntimeMaxSec` is `--max-minutes`. SIGKILL to the whole unit kills `ExecStopPost` too,
+  so a small shell outside the unit waits for it and then releases the runtime if needed.
 - Its notebook id is saved before the request, so a runtime granted just as the job died is found.
 - The runtime releases itself 5 minutes after the limit if this host is down by then. That timer
   starts with the script, so a host crash between the grant and the script's start relies on `job sweep`
@@ -160,7 +161,7 @@ the rise Colab reported when its runtime was added. If something else started or
 moment the rate is unknown; a GPU job is then listed without a cost.
 
 Cost against the [resource targets](../../README.md#lightweight-architecture-constraint): no new
-crate, daemon, port or resident process, and nothing at all while no job runs. The release binary
+crate, daemon, port or resident process, and nothing runs while there is no job. The release binary
 grows by 0.16 MiB, to 8.35 MiB.
 
 ## Build and test

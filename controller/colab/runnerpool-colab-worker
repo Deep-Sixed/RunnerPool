@@ -441,7 +441,7 @@ def build_remote_job_script(script_b64: str, name: str, args: list[str], self_re
         "    time.sleep(30)\n"
     )
     return f"""
-import base64, codecs, os, signal, subprocess, sys, threading
+import base64, codecs, os, signal, subprocess, sys, threading, warnings
 
 os.makedirs("/content", exist_ok=True)
 with open("/tmp/runnerpool-self-release.log", "w") as lf:
@@ -470,6 +470,7 @@ except KeyboardInterrupt:
 for t in pumps:
     t.join(10)
 if rc != 0:
+    warnings.simplefilter("ignore")  # IPython warns about SystemExit
     raise SystemExit(rc if rc > 0 else 128 - rc)
 """
 

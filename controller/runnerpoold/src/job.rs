@@ -4,8 +4,8 @@
 //! workflow, and the controller loop takes no part. What matters is that the runtime is always
 //! released, because a forgotten GPU keeps spending compute units:
 //!
-//! 1. The unit's `ExecStopPost` releases it however the job ended, SIGKILL included, and
-//!    `RuntimeMaxSec` bounds how long the job runs.
+//! 1. The unit's `ExecStopPost` releases it when the job ends, and `RuntimeMaxSec` bounds how long
+//!    that takes. The shell that waits for the unit releases it too, if that did not happen.
 //! 2. The notebook id is saved before the runtime is requested. Colab looks a runtime up by that
 //!    id, so one granted just as the job died is still found.
 //! 3. The runtime releases itself [`SELF_RELEASE_GRACE_MIN`] minutes after the time limit, in case
@@ -31,6 +31,15 @@ use crate::colab::{AuthorizedUserCreds, ColabClient, RuntimeSpec, make_nbh};
 use crate::config::{ColabConfig, Config};
 use crate::model::ColabShape;
 use crate::usage::default_unit_for_config;
+
+/// `eprintln!` panics once the terminal or pipe is gone, which must never stop a release.
+macro_rules! say {
+    ($($arg:tt)*) => { drop(writeln!(std::io::stderr(), $($arg)*)) };
+}
+
+/// Runs the unit, then releases again from outside it: SIGKILL to the whole unit (`systemctl kill
+/// -s KILL`) also kills its `ExecStopPost`. This outlives a killed `job run`.
+const RUN_THEN_RELEASE: &str = r#""$@"; code=$?; "$0" --config "$RP_CONFIG" job release "$RP_JOB"; exit $code"#;
 
 const SELF_RELEASE_GRACE_MIN: u64 = 5;
 /// A record this young may belong to a job whose unit is still being started.
@@ -259,7 +268,7 @@ impl Jobs {
         }
         let script_name = script.file_name().and_then(|n| n.to_str()).context("script needs a file name")?.to_string();
         if let Err(e) = self.sweep().await {
-            eprintln!("job: sweeping earlier jobs: {e:#}");
+            say!("job: sweeping earlier jobs: {e:#}");
         }
         let balance = self.client.ccu_info().await?.current_balance;
         if balance < self.cfg.min_compute_units {
@@ -282,14 +291,17 @@ impl Jobs {
         };
         self.store.write(&self.store.script_path(&name), &body)?;
         self.store.save(&rec)?;
-        eprintln!("job: {name}, at most {max_minutes} min; Ctrl-C or `systemctl stop {name}` ends it");
+        say!("job: {name}, at most {max_minutes} min; Ctrl-C or `systemctl stop {name}` ends it");
 
         let exe = std::env::current_exe()?;
         let (exe, config) = (exe.display(), self.config_path.display());
         let mut interrupt = signal(SignalKind::interrupt())?;
         let mut terminate = signal(SignalKind::terminate())?;
         let mut hangup = signal(SignalKind::hangup())?;
-        let mut unit = Command::new("systemd-run")
+        let mut unit = Command::new("sh")
+            .args(["-c", RUN_THEN_RELEASE, &exe.to_string(), "systemd-run"])
+            .env("RP_CONFIG", &self.config_path)
+            .env("RP_JOB", &name)
             .args(["--quiet", "--collect", "--wait", "--pipe", "--slice=runnerpool.slice"])
             .arg(format!("--unit={name}"))
             .args(["-p", "TimeoutStopSec=180", "-p", &format!("RuntimeMaxSec={}", max_minutes * 60)])
@@ -298,7 +310,7 @@ impl Jobs {
             .stdin(Stdio::null())
             .process_group(0) // Ctrl-C reaches this process only, which then stops the unit
             .spawn()
-            .context("running systemd-run")?;
+            .context("starting the job")?;
         let stopped = tokio::select! {
             status = unit.wait() => Err(status?),
             _ = interrupt.recv() => Ok(130),
@@ -308,13 +320,13 @@ impl Jobs {
         let code = match stopped {
             Err(status) => status.code().unwrap_or(1),
             Ok(code) => {
-                eprintln!("job: stopping {name} and releasing its runtime");
+                say!("job: stopping {name} and releasing its runtime");
                 let _ = Command::new("systemctl").args(["stop", &format!("{name}.service")]).status().await;
                 let _ = unit.wait().await;
                 code
             }
         };
-        // Still there if the unit never started or its release failed.
+        // Still there if both releases failed.
         if self.store.load(&name)?.is_some() {
             self.release(&name).await?;
         }
@@ -329,14 +341,14 @@ impl Jobs {
         let rt = self.client.assign_runtime(&rec.nbh, rec.spec()).await?;
         rec.endpoint = Some(rt.endpoint.clone());
         self.store.save(&rec)?;
-        eprintln!("job: {} ready ({})", rt.endpoint, rec.gpu.as_deref().unwrap_or("CPU"));
+        say!("job: {} ready ({})", rt.endpoint, rec.gpu.as_deref().unwrap_or("CPU"));
         // Only attributable to this job if nothing else came or went meanwhile.
         if let Ok(after) = self.client.ccu_info().await {
             let rate = after.consumption_rate_hourly - before.consumption_rate_hourly;
             if after.assignments_count == before.assignments_count + 1 && rate > 0.0 {
                 rec.rate_ccu_hr = Some(rate);
                 self.store.save(&rec)?;
-                eprintln!("job: {rate:.2} compute units per hour, balance {:.2}", after.current_balance);
+                say!("job: {rate:.2} compute units per hour, balance {:.2}", after.current_balance);
             }
         }
 
@@ -373,18 +385,19 @@ impl Jobs {
         let released = release(&self.client, &self.store, &mut rec, Duration::from_secs(1))
             .await
             .with_context(|| format!("{name}: release NOT confirmed; `runnerpoold job sweep` retries"))?;
+        let _ = std::fs::remove_file(self.secret_dir.join(format!("{name}.colab")));
+        self.store.remove(name)?;
         match released {
             Some(endpoint) => {
                 let line = usage_line(&rec, &endpoint, unix_now());
                 if let Err(e) = self.log_usage(&line).await {
-                    eprintln!("job: usage not logged ({e:#}): {line}");
+                    say!("job: usage not logged ({e:#}): {line}");
                 }
-                eprintln!("job: {endpoint} released");
+                say!("job: {endpoint} released");
             }
-            None => eprintln!("job: {name}: no runtime was allocated"),
+            None => say!("job: {name}: no runtime was allocated"),
         }
-        let _ = std::fs::remove_file(self.secret_dir.join(format!("{name}.colab")));
-        self.store.remove(name)
+        Ok(())
     }
 
     /// Files the line under the controller's own unit, which is where `usage` looks. This process's
@@ -409,9 +422,9 @@ impl Jobs {
             if unix_now().saturating_sub(rec.created_at) < SWEEP_MIN_AGE_S || unit_active(&rec.name).await? {
                 continue;
             }
-            eprintln!("job: {} was left over", rec.name);
+            say!("job: {} was left over", rec.name);
             if let Err(e) = self.release(&rec.name).await {
-                eprintln!("job: {e:#}");
+                say!("job: {e:#}");
                 failed += 1;
             }
         }
