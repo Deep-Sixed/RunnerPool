@@ -162,11 +162,13 @@ pub struct CalculatedUsage {
     pub warm_reused_workers: u64,
     pub jobs_started: u64,
     pub jobs_completed: u64,
+    pub matched_completed_jobs: u64,
     pub total_runtime_s: u64,
     pub active_runtime_s: u64,
     pub idle_runtime_s: u64,
     pub idle_pct: f64,
     pub total_ccu: f64,
+    pub structured_total_ccu: f64,
     pub active_ccu: f64,
     pub idle_ccu: f64,
     pub avg_ccu_per_worker: Option<f64>,
@@ -184,16 +186,19 @@ pub struct RepoShapeUsage {
     pub hourly_rate_ccu: f64,
     pub runtimes_assigned: u64,
     pub runtimes_released: u64,
+    pub structured_runtimes: u64,
     pub legacy_estimated_runtimes: u64,
     pub workers_provisioned: u64,
     pub warm_reused_workers: u64,
     pub jobs_started: u64,
     pub jobs_completed: u64,
+    pub matched_completed_jobs: u64,
     pub total_runtime_s: u64,
     pub active_runtime_s: u64,
     pub idle_runtime_s: u64,
     pub idle_pct: f64,
     pub total_ccu: f64,
+    pub structured_total_ccu: f64,
     pub active_ccu: f64,
     pub idle_ccu: f64,
     pub avg_ccu_per_worker: Option<f64>,
@@ -208,6 +213,8 @@ pub struct WorkflowCapacityEstimate {
     pub shape: String,
     pub usable_balance_ccu: f64,
     pub reserve_preserved_ccu: f64,
+    pub sample_completed_jobs: u64,
+    pub sample_structured_ccu: f64,
     pub avg_ccu_per_job: f64,
     pub jobs_per_workflow: f64,
     pub jobs_per_workflow_source: String,
@@ -254,9 +261,14 @@ impl StatsAccum {
 struct BucketAccum {
     runtimes_assigned: u64,
     runtimes_released: u64,
+    structured_runtimes: u64,
     legacy_estimated_runtimes: u64,
     /// Distinct workers observed in `worker_assigned` events.
     assigned_workers: HashSet<String>,
+    /// Maps worker name -> Colab runtime endpoint (from `worker_assigned` / `worker_finished`).
+    worker_endpoint: HashMap<String, String>,
+    /// Endpoints that have emitted a structured `runtime_released` event in this bucket.
+    released_structured_endpoints: HashSet<String>,
     /// Cumulative `workers=` count from `runtime_released` (covers workers assigned before window start).
     released_workers_count: u64,
     /// Provisioned workers reconstructed from legacy logs (never counted as completed jobs).
@@ -274,6 +286,7 @@ struct BucketAccum {
     active_runtime_s: u64,
     idle_runtime_s: u64,
     total_ccu: f64,
+    structured_total_ccu: f64,
     active_ccu: f64,
     idle_ccu: f64,
     job_durations: StatsAccum,
@@ -285,6 +298,15 @@ struct BucketAccum {
 impl BucketAccum {
     fn workers_provisioned(&self) -> u64 {
         (self.assigned_workers.len() as u64).max(self.released_workers_count) + self.legacy_workers_provisioned
+    }
+
+    /// Completed jobs whose worker ran on a structured runtime that has already released.
+    /// Keeps cost-per-job numerators and denominators strictly in the same reporting period.
+    fn matched_completed_jobs(&self) -> u64 {
+        self.completed_job_workers
+            .iter()
+            .filter(|w| self.worker_endpoint.get(*w).is_some_and(|ep| self.released_structured_endpoints.contains(ep)))
+            .count() as u64
     }
 
     fn finalize_jobs(&mut self) {
@@ -519,6 +541,9 @@ pub fn build_report(
                     }
                     if repo_matches(&repo, query.repo_filter.as_deref()) {
                         let b = buckets.entry((repo, shape.as_str().to_string())).or_default();
+                        if let (Some(w), Some(ep)) = (kv.get("worker"), kv.get("endpoint").filter(|e| !e.is_empty())) {
+                            b.worker_endpoint.insert(w.clone(), ep.clone());
+                        }
                         let inserted = kv.get("worker").is_none_or(|w| b.assigned_workers.insert(w.clone()));
                         if inserted && kv.get("reused").is_some_and(|v| v == "true") {
                             b.warm_reused_workers += 1;
@@ -540,10 +565,13 @@ pub fn build_report(
                         .or_else(|| pool_default_shape.get(&pool).copied())
                         .unwrap_or_default();
                     if repo_matches(&repo, query.repo_filter.as_deref()) {
+                        let b = buckets.entry((repo, shape.as_str().to_string())).or_default();
+                        if let (Some(w), Some(ep)) = (kv.get("worker"), kv.get("endpoint").filter(|e| !e.is_empty())) {
+                            b.worker_endpoint.insert(w.clone(), ep.clone());
+                        }
                         if let (Some(w), Some(dur)) =
                             (kv.get("worker"), kv.get("duration_s").and_then(|s| s.parse::<u64>().ok()))
                         {
-                            let b = buckets.entry((repo, shape.as_str().to_string())).or_default();
                             b.finished_worker_durations.insert(w.clone(), dur);
                         }
                     }
@@ -664,11 +692,16 @@ pub fn build_report(
                         structured_runtimes += 1;
                         let b = buckets.entry((repo, shape.as_str().to_string())).or_default();
                         b.runtimes_released += 1;
+                        b.structured_runtimes += 1;
+                        if !ep.is_empty() {
+                            b.released_structured_endpoints.insert(ep);
+                        }
                         b.released_workers_count += workers;
                         b.total_runtime_s = b.total_runtime_s.saturating_add(total_s);
                         b.active_runtime_s = b.active_runtime_s.saturating_add(active_s);
                         b.idle_runtime_s = b.idle_runtime_s.saturating_add(idle_s);
                         b.total_ccu += calc_ccu;
+                        b.structured_total_ccu += calc_ccu;
                         b.active_ccu += active_ccu;
                         b.idle_ccu += idle_ccu;
                     }
@@ -830,10 +863,12 @@ pub fn build_report(
     let mut tot_reused = 0u64;
     let mut tot_jobs_started = 0u64;
     let mut tot_jobs_completed = 0u64;
+    let mut tot_matched_completed_jobs = 0u64;
     let mut tot_rt_s = 0u64;
     let mut tot_act_s = 0u64;
     let mut tot_idl_s = 0u64;
     let mut tot_ccu = 0.0f64;
+    let mut tot_structured_ccu = 0.0f64;
     let mut tot_act_ccu = 0.0f64;
     let mut tot_idl_ccu = 0.0f64;
     let mut tot_dur = StatsAccum::default();
@@ -848,6 +883,7 @@ pub fn build_report(
         let workers_provisioned = b.workers_provisioned();
         let jobs_started = b.started_job_workers.len() as u64;
         let jobs_completed = b.completed_job_workers.len() as u64;
+        let matched_completed_jobs = b.matched_completed_jobs();
         let idle_pct = if b.total_runtime_s > 0 {
             round2((b.idle_runtime_s as f64 / b.total_runtime_s as f64) * 100.0)
         } else {
@@ -855,7 +891,11 @@ pub fn build_report(
         };
         let avg_ccu_per_worker =
             if workers_provisioned > 0 { Some(round6(b.total_ccu / workers_provisioned as f64)) } else { None };
-        let avg_ccu_per_job = if jobs_completed > 0 { Some(round6(b.total_ccu / jobs_completed as f64)) } else { None };
+        let avg_ccu_per_job = if matched_completed_jobs > 0 {
+            Some(round6(b.structured_total_ccu / matched_completed_jobs as f64))
+        } else {
+            None
+        };
 
         tot_assigned += b.runtimes_assigned;
         tot_released += b.runtimes_released;
@@ -863,10 +903,12 @@ pub fn build_report(
         tot_reused += b.warm_reused_workers;
         tot_jobs_started += jobs_started;
         tot_jobs_completed += jobs_completed;
+        tot_matched_completed_jobs += matched_completed_jobs;
         tot_rt_s = tot_rt_s.saturating_add(b.total_runtime_s);
         tot_act_s = tot_act_s.saturating_add(b.active_runtime_s);
         tot_idl_s = tot_idl_s.saturating_add(b.idle_runtime_s);
         tot_ccu += b.total_ccu;
+        tot_structured_ccu += b.structured_total_ccu;
         tot_act_ccu += b.active_ccu;
         tot_idl_ccu += b.idle_ccu;
         if b.job_durations.count > 0 {
@@ -911,6 +953,8 @@ pub fn build_report(
                     shape: shape_str.clone(),
                     usable_balance_ccu: usable,
                     reserve_preserved_ccu: round4(reserve_ccu),
+                    sample_completed_jobs: matched_completed_jobs,
+                    sample_structured_ccu: round6(b.structured_total_ccu),
                     avg_ccu_per_job: avg_job,
                     jobs_per_workflow: jpw,
                     jobs_per_workflow_source: jpw_src,
@@ -927,16 +971,19 @@ pub fn build_report(
             hourly_rate_ccu: shape.hourly_rate_ccu(),
             runtimes_assigned: b.runtimes_assigned,
             runtimes_released: b.runtimes_released,
+            structured_runtimes: b.structured_runtimes,
             legacy_estimated_runtimes: b.legacy_estimated_runtimes,
             workers_provisioned,
             warm_reused_workers: b.warm_reused_workers,
             jobs_started,
             jobs_completed,
+            matched_completed_jobs,
             total_runtime_s: b.total_runtime_s,
             active_runtime_s: b.active_runtime_s,
             idle_runtime_s: b.idle_runtime_s,
             idle_pct,
             total_ccu: round6(b.total_ccu),
+            structured_total_ccu: round6(b.structured_total_ccu),
             active_ccu: round6(b.active_ccu),
             idle_ccu: round6(b.idle_ccu),
             avg_ccu_per_worker,
@@ -948,7 +995,11 @@ pub fn build_report(
 
     let tot_idle_pct = if tot_rt_s > 0 { round2((tot_idl_s as f64 / tot_rt_s as f64) * 100.0) } else { 0.0 };
     let tot_avg_worker = if tot_workers > 0 { Some(round6(tot_ccu / tot_workers as f64)) } else { None };
-    let tot_avg_job = if tot_jobs_completed > 0 { Some(round6(tot_ccu / tot_jobs_completed as f64)) } else { None };
+    let tot_avg_job = if tot_matched_completed_jobs > 0 {
+        Some(round6(tot_structured_ccu / tot_matched_completed_jobs as f64))
+    } else {
+        None
+    };
 
     UsageReport {
         window: WindowInfo {
@@ -968,11 +1019,13 @@ pub fn build_report(
             warm_reused_workers: tot_reused,
             jobs_started: tot_jobs_started,
             jobs_completed: tot_jobs_completed,
+            matched_completed_jobs: tot_matched_completed_jobs,
             total_runtime_s: tot_rt_s,
             active_runtime_s: tot_act_s,
             idle_runtime_s: tot_idl_s,
             idle_pct: tot_idle_pct,
             total_ccu: round6(tot_ccu),
+            structured_total_ccu: round6(tot_structured_ccu),
             active_ccu: round6(tot_act_ccu),
             idle_ccu: round6(tot_idl_ccu),
             avg_ccu_per_worker: tot_avg_worker,
@@ -1066,11 +1119,20 @@ pub fn format_text(r: &UsageReport) -> String {
     );
     let _ = writeln!(
         out,
-        "  Workers / jobs:      {} provisioned ({} warm-reused), {} jobs started, {} jobs completed",
-        c.workers_provisioned, c.warm_reused_workers, c.jobs_started, c.jobs_completed
+        "  Workers / jobs:      {} provisioned ({} warm-reused), {} jobs started, {} jobs completed ({} matched)",
+        c.workers_provisioned, c.warm_reused_workers, c.jobs_started, c.jobs_completed, c.matched_completed_jobs
     );
     if let Some(avg) = c.avg_ccu_per_job {
-        let _ = writeln!(out, "  Avg cost / job:      {avg:.4} CCU (completed jobs; includes all runtime overhead)");
+        let _ = writeln!(
+            out,
+            "  Avg cost / job:      {avg:.4} CCU  (n={} completed jobs across {} released structured runtimes)",
+            c.matched_completed_jobs, c.structured_runtimes
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "  Avg cost / job:      insufficient data (0 completed jobs on released structured runtimes)"
+        );
     }
     if let Some(avg) = c.avg_ccu_per_worker {
         let _ = writeln!(out, "  Avg cost / worker:   {avg:.4} CCU (provisioned workers)");
@@ -1100,19 +1162,20 @@ pub fn format_text(r: &UsageReport) -> String {
         let _ = writeln!(out, "\nBy Repository & Runtime Shape (calculated):");
         let _ = writeln!(
             out,
-            "  {:<24} {:<8} {:>5} {:>5} {:>5} {:>9} {:>9} {:>9} {:>9} {:>7}",
-            "REPOSITORY", "SHAPE", "WRKS", "STRT", "DONE", "CALC CCU", "ACTIVE", "IDLE", "CCU/JOB", "IDLE%"
+            "  {:<24} {:<8} {:>5} {:>5} {:>5} {:>5} {:>9} {:>9} {:>9} {:>9} {:>7}",
+            "REPOSITORY", "SHAPE", "WRKS", "STRT", "DONE", "MATCH", "CALC CCU", "ACTIVE", "IDLE", "CCU/JOB", "IDLE%"
         );
         for row in &c.by_repo_shape {
             let cpj = row.avg_ccu_per_job.map_or("-".into(), |v| format!("{v:.4}"));
             let _ = writeln!(
                 out,
-                "  {:<24} {:<8} {:>5} {:>5} {:>5} {:>9.4} {:>9.4} {:>9.4} {:>9} {:>6.1}%",
+                "  {:<24} {:<8} {:>5} {:>5} {:>5} {:>5} {:>9.4} {:>9.4} {:>9.4} {:>9} {:>6.1}%",
                 row.repo,
                 row.shape,
                 row.workers_provisioned,
                 row.jobs_started,
                 row.jobs_completed,
+                row.matched_completed_jobs,
                 row.total_ccu,
                 row.active_ccu,
                 row.idle_ccu,
@@ -1127,17 +1190,21 @@ pub fn format_text(r: &UsageReport) -> String {
         for est in &c.remaining_capacity {
             let _ = writeln!(
                 out,
-                "  {} ({}): ~{} jobs / ~{} workflows  (at {:.4} CCU/job, {:.1} jobs/workflow [{}], usable {:.2} CCU)",
+                "  {} ({}): ~{} jobs / ~{} workflows  (at {:.4} CCU/job [n={} completed jobs], {:.1} jobs/workflow [{}], usable {:.2} CCU)",
                 est.repo,
                 est.shape,
                 est.estimated_remaining_jobs,
                 est.estimated_remaining_workflows,
                 est.avg_ccu_per_job,
+                est.sample_completed_jobs,
                 est.jobs_per_workflow,
                 est.jobs_per_workflow_source,
                 est.usable_balance_ccu
             );
         }
+    } else if g.usable_balance_ccu.is_some() || c.runtimes_released > 0 || c.workers_provisioned > 0 {
+        let _ = writeln!(out, "\nEstimated Remaining Capacity (above {:.2} CCU reserve):", g.reserve_ccu);
+        let _ = writeln!(out, "  Insufficient data (no completed jobs on released structured runtimes yet).");
     }
 
     out
@@ -1327,6 +1394,7 @@ workers_per_runtime = 1
     fn remaining_capacity_is_zero_at_or_below_reserve() {
         let cfg = test_cfg();
         let lines = vec![
+            r#"2026-12-25T04:25:00.000000+0000 omnilink-ci runnerpoold[1]: 2026-12-25T04:25:00Z INFO colab_usage event="worker_assigned" worker=rp-c-p70dream-olcb-aaaa1111 endpoint=m-hm-1 pool=olcb repo=Deep-Sixed/OmniLink shape="highmem" reused=false"#.into(),
             r#"2026-12-25T04:25:00.000000+0000 omnilink-ci runnerpoold[1]: 2026-12-25T04:25:00Z INFO colab_usage event="job_started" worker=rp-c-p70dream-olcb-aaaa1111 pool=olcb repo=Deep-Sixed/OmniLink kind="colab" shape="highmem" run_id=1 queue_wait_s=10"#.into(),
             r#"2026-12-25T04:33:00.000000+0000 omnilink-ci runnerpoold[1]: 2026-12-25T04:33:00Z INFO colab_usage event="job_completed" worker=rp-c-p70dream-olcb-aaaa1111 pool=olcb repo=Deep-Sixed/OmniLink kind="colab" shape="highmem" run_id=1 duration_s=480"#.into(),
             r#"2026-12-25T04:35:00.000000+0000 omnilink-ci runnerpoold[1]: 2026-12-25T04:35:00Z INFO colab_usage event="runtime_released" endpoint=m-hm-1 pool=olcb repo=Deep-Sixed/OmniLink shape="highmem" rate_ccu_hr="0.2600" total_s=600 active_s=480 idle_s=120 workers=1 calc_ccu="0.043333" active_ccu="0.034667" idle_ccu="0.008667" reason="drained""#.into(),
@@ -1334,6 +1402,7 @@ workers_per_runtime = 1
         let live = Ok(Some(CcuInfo { current_balance: 48.0, consumption_rate_hourly: 0.0, assignments_count: 0 }));
         let report = build_report(&lines, &cfg, live, &base_query(None), bounds("today", None));
         assert_eq!(report.google_reported.usable_balance_ccu, Some(0.0));
+        assert_eq!(report.calculated.remaining_capacity[0].sample_completed_jobs, 1);
         assert_eq!(report.calculated.remaining_capacity[0].estimated_remaining_jobs, 0);
         assert_eq!(report.calculated.remaining_capacity[0].estimated_remaining_workflows, 0);
     }
@@ -1391,5 +1460,69 @@ workers_per_runtime = 1
         assert!(dr.job_duration_s.is_none());
         assert_eq!(report.calculated.remaining_capacity.len(), 1);
         assert_eq!(report.calculated.remaining_capacity[0].repo, "Deep-Sixed/OmniLink");
+        assert_eq!(report.calculated.remaining_capacity[0].sample_completed_jobs, 1);
+    }
+
+    #[test]
+    fn mixed_legacy_active_and_warm_reused_runtimes_match_cost_period() {
+        let cfg = test_cfg();
+        // Phase A: legacy runtime drained (1h = 0.26 CCU) + 2 structured jobs completed on
+        // still-active warm runtimes (no structured runtime_released yet).
+        let phase_a = vec![
+            r#"2026-12-25T01:00:00.000000+0000 omnilink-ci runnerpoold[1]: 2026-12-25T01:00:00Z INFO done action=Launch { pool: "olcb", kind: Colab, name: WorkerName { kind: Colab, owner: Some(Owner { instance: "p70dream", pool: "olcb" }), full: "rp-c-p70dream-olcb-leg11111" } }"#.into(),
+            r#"2026-12-25T02:00:00.000000+0000 omnilink-ci runnerpoold[1]: 2026-12-25T02:00:00Z INFO done action=DrainColabRuntime { endpoint: "m-hm-legacy01" }"#.into(),
+            // Active structured runtime r1: warm-reused for 2 completed jobs + 1 unused worker (not released yet).
+            r#"2026-12-25T03:00:00.000000+0000 omnilink-ci runnerpoold[2]: 2026-12-25T03:00:00Z INFO colab_usage event="runtime_assigned" endpoint=m-hm-act1 pool=olcb repo=Deep-Sixed/OmniLink shape="highmem" rate_ccu_hr="0.2600""#.into(),
+            r#"2026-12-25T03:00:00.000000+0000 omnilink-ci runnerpoold[2]: 2026-12-25T03:00:00Z INFO colab_usage event="worker_assigned" worker=rp-c-p70dream-olcb-act11111 endpoint=m-hm-act1 pool=olcb repo=Deep-Sixed/OmniLink shape="highmem" reused=false"#.into(),
+            r#"2026-12-25T03:00:20.000000+0000 omnilink-ci runnerpoold[2]: 2026-12-25T03:00:20Z INFO colab_usage event="job_started" worker=rp-c-p70dream-olcb-act11111 pool=olcb repo=Deep-Sixed/OmniLink kind="colab" shape="highmem" run_id=501 queue_wait_s=20"#.into(),
+            r#"2026-12-25T03:08:20.000000+0000 omnilink-ci runnerpoold[2]: 2026-12-25T03:08:20Z INFO colab_usage event="job_completed" worker=rp-c-p70dream-olcb-act11111 pool=olcb repo=Deep-Sixed/OmniLink kind="colab" shape="highmem" run_id=501 duration_s=480"#.into(),
+            r#"2026-12-25T03:08:25.000000+0000 omnilink-ci runnerpoold[2]: 2026-12-25T03:08:25Z INFO colab_usage event="worker_finished" worker=rp-c-p70dream-olcb-act11111 endpoint=m-hm-act1 pool=olcb repo=Deep-Sixed/OmniLink shape="highmem" duration_s=505"#.into(),
+            r#"2026-12-25T03:08:40.000000+0000 omnilink-ci runnerpoold[2]: 2026-12-25T03:08:40Z INFO colab_usage event="worker_assigned" worker=rp-c-p70dream-olcb-act22222 endpoint=m-hm-act1 pool=olcb repo=Deep-Sixed/OmniLink shape="highmem" reused=true"#.into(),
+            r#"2026-12-25T03:08:50.000000+0000 omnilink-ci runnerpoold[2]: 2026-12-25T03:08:50Z INFO colab_usage event="job_started" worker=rp-c-p70dream-olcb-act22222 pool=olcb repo=Deep-Sixed/OmniLink kind="colab" shape="highmem" run_id=501 queue_wait_s=530"#.into(),
+            r#"2026-12-25T03:17:00.000000+0000 omnilink-ci runnerpoold[2]: 2026-12-25T03:17:00Z INFO colab_usage event="job_completed" worker=rp-c-p70dream-olcb-act22222 pool=olcb repo=Deep-Sixed/OmniLink kind="colab" shape="highmem" run_id=501 duration_s=490"#.into(),
+            r#"2026-12-25T03:17:05.000000+0000 omnilink-ci runnerpoold[2]: 2026-12-25T03:17:05Z INFO colab_usage event="worker_finished" worker=rp-c-p70dream-olcb-act22222 endpoint=m-hm-act1 pool=olcb repo=Deep-Sixed/OmniLink shape="highmem" duration_s=505"#.into(),
+            r#"2026-12-25T03:17:20.000000+0000 omnilink-ci runnerpoold[2]: 2026-12-25T03:17:20Z INFO colab_usage event="worker_assigned" worker=rp-c-p70dream-olcb-unused99 endpoint=m-hm-act1 pool=olcb repo=Deep-Sixed/OmniLink shape="highmem" reused=true"#.into(),
+            r#"2026-12-25T03:20:00.000000+0000 omnilink-ci runnerpoold[2]: 2026-12-25T03:20:00Z INFO colab_usage event="worker_finished" worker=rp-c-p70dream-olcb-unused99 endpoint=m-hm-act1 pool=olcb repo=Deep-Sixed/OmniLink shape="highmem" duration_s=160"#.into(),
+        ];
+
+        let live = Ok(Some(CcuInfo { current_balance: 350.0, consumption_rate_hourly: 0.26, assignments_count: 1 }));
+        let rep_a = build_report(&phase_a, &cfg, live.clone(), &base_query(None), bounds("today", None));
+        // Historical 0.26 CCU preserved, but MUST NOT be divided by the 2 active structured completions!
+        assert!((rep_a.calculated.total_ccu - 0.26).abs() < 1e-6);
+        assert_eq!(rep_a.calculated.structured_total_ccu, 0.0);
+        assert_eq!(rep_a.calculated.jobs_completed, 2);
+        assert_eq!(rep_a.calculated.matched_completed_jobs, 0);
+        assert_eq!(rep_a.calculated.avg_ccu_per_job, None);
+        assert!(rep_a.calculated.remaining_capacity.is_empty());
+        let txt_a = format_text(&rep_a);
+        assert!(txt_a.contains("insufficient data"));
+        assert!(txt_a.contains("Insufficient data"));
+
+        // Phase B: r1 releases (0.10 CCU, covering 2 warm-reused completed jobs + 1 unused worker),
+        // while a 2nd structured runtime r2 completes 1 job and stays active (not yet released).
+        let mut phase_b = phase_a;
+        phase_b.extend([
+            r#"2026-12-25T03:22:00.000000+0000 omnilink-ci runnerpoold[2]: 2026-12-25T03:22:00Z INFO colab_usage event="runtime_released" endpoint=m-hm-act1 pool=olcb repo=Deep-Sixed/OmniLink shape="highmem" rate_ccu_hr="0.2600" total_s=1385 active_s=1265 idle_s=120 workers=3 calc_ccu="0.100000" active_ccu="0.091333" idle_ccu="0.008667" reason="drained""#.into(),
+            r#"2026-12-25T03:25:00.000000+0000 omnilink-ci runnerpoold[2]: 2026-12-25T03:25:00Z INFO colab_usage event="runtime_assigned" endpoint=m-hm-act2 pool=olcb repo=Deep-Sixed/OmniLink shape="highmem" rate_ccu_hr="0.2600""#.into(),
+            r#"2026-12-25T03:25:00.000000+0000 omnilink-ci runnerpoold[2]: 2026-12-25T03:25:00Z INFO colab_usage event="worker_assigned" worker=rp-c-p70dream-olcb-act33333 endpoint=m-hm-act2 pool=olcb repo=Deep-Sixed/OmniLink shape="highmem" reused=false"#.into(),
+            r#"2026-12-25T03:25:15.000000+0000 omnilink-ci runnerpoold[2]: 2026-12-25T03:25:15Z INFO colab_usage event="job_started" worker=rp-c-p70dream-olcb-act33333 pool=olcb repo=Deep-Sixed/OmniLink kind="colab" shape="highmem" run_id=501 queue_wait_s=15"#.into(),
+            r#"2026-12-25T03:33:15.000000+0000 omnilink-ci runnerpoold[2]: 2026-12-25T03:33:15Z INFO colab_usage event="job_completed" worker=rp-c-p70dream-olcb-act33333 pool=olcb repo=Deep-Sixed/OmniLink kind="colab" shape="highmem" run_id=501 duration_s=480"#.into(),
+        ]);
+
+        let rep_b = build_report(&phase_b, &cfg, live, &base_query(None), bounds("today", None));
+        // Total historical CCU = 0.26 legacy + 0.10 structured = 0.36 preserved.
+        assert!((rep_b.calculated.total_ccu - 0.36).abs() < 1e-6);
+        assert!((rep_b.calculated.structured_total_ccu - 0.10).abs() < 1e-6);
+        // All 3 structured completions counted, but only the 2 on released r1 enter avg/job.
+        assert_eq!(rep_b.calculated.jobs_completed, 3);
+        assert_eq!(rep_b.calculated.matched_completed_jobs, 2);
+        // 0.10 / 2 = 0.05 (preserves unused99's compute cost inside r1, excludes legacy & active r2).
+        assert_eq!(rep_b.calculated.avg_ccu_per_job, Some(0.05));
+        assert_eq!(rep_b.calculated.remaining_capacity.len(), 1);
+        assert_eq!(rep_b.calculated.remaining_capacity[0].sample_completed_jobs, 2);
+        assert_eq!(rep_b.calculated.remaining_capacity[0].avg_ccu_per_job, 0.05);
+        assert_eq!(rep_b.calculated.remaining_capacity[0].estimated_remaining_jobs, 6000);
+        let txt_b = format_text(&rep_b);
+        assert!(txt_b.contains("n=2 completed jobs"));
     }
 }
