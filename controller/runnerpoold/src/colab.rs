@@ -524,11 +524,59 @@ struct PersistedState {
 struct PersistedRuntime {
     endpoint: String,
     pool: String,
+    #[serde(default)]
+    repo: String,
     shape: ColabShape,
     created_at: u64,
     last_active_at: u64,
     max_workers: u32,
     workers: Vec<String>,
+    #[serde(default)]
+    jobs_served: u32,
+    #[serde(default)]
+    active_s: u64,
+    #[serde(default)]
+    busy_since: Option<u64>,
+    #[serde(default)]
+    worker_started_at: HashMap<String, u64>,
+}
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn log_runtime_released(rt: &PersistedRuntime, now: u64, reason: &str) {
+    let total_s = if rt.created_at > 0 { now.saturating_sub(rt.created_at) } else { 0 };
+    let mut active_s = rt.active_s;
+    if let Some(bs) = rt.busy_since {
+        active_s = active_s.saturating_add(now.saturating_sub(bs));
+    }
+    if total_s > 0 {
+        active_s = active_s.min(total_s);
+    }
+    let idle_s = total_s.saturating_sub(active_s);
+    let rate = rt.shape.hourly_rate_ccu();
+    let calc_ccu = (total_s as f64 / 3600.0) * rate;
+    let active_ccu = (active_s as f64 / 3600.0) * rate;
+    let idle_ccu = (idle_s as f64 / 3600.0) * rate;
+    tracing::info!(
+        target: "runnerpoold::usage",
+        event = "runtime_released",
+        endpoint = %rt.endpoint,
+        pool = %rt.pool,
+        repo = %rt.repo,
+        shape = rt.shape.as_str(),
+        rate_ccu_hr = format!("{rate:.4}"),
+        total_s,
+        active_s,
+        idle_s,
+        jobs = rt.jobs_served,
+        calc_ccu = format!("{calc_ccu:.6}"),
+        active_ccu = format!("{active_ccu:.6}"),
+        idle_ccu = format!("{idle_ccu:.6}"),
+        reason,
+        "colab_usage"
+    );
 }
 
 #[derive(Clone)]
@@ -566,6 +614,11 @@ impl ColabManager {
 
     pub fn config(&self) -> &ColabConfig {
         &self.cfg
+    }
+
+    /// Read-only live query of Google's reported CCU balance, burn rate, and assignment count.
+    pub async fn ccu_info(&self) -> Result<CcuInfo, ColabError> {
+        self.client.ccu_info().await
     }
 
     fn load_state(&self) -> Result<PersistedState, ColabError> {
@@ -675,7 +728,17 @@ impl ColabManager {
         // Keep only owned runtimes that still exist remotely; merge any in-memory
         // double-failure orphans so they are persisted once disk recovers and drained ASAP.
         inner.untracked_orphans.retain(|rt| remote_by_ep.contains_key(rt.endpoint.as_str()));
-        state.runtimes.retain(|rt| remote_by_ep.contains_key(rt.endpoint.as_str()));
+        let mut vanished: Vec<PersistedRuntime> = Vec::new();
+        state.runtimes.retain(|rt| {
+            let keep = remote_by_ep.contains_key(rt.endpoint.as_str());
+            if !keep && !read_only {
+                vanished.push(rt.clone());
+            }
+            keep
+        });
+        for rt in &vanished {
+            log_runtime_released(rt, now, "expired_remotely");
+        }
         for orphan in &inner.untracked_orphans {
             if !state.runtimes.iter().any(|rt| rt.endpoint == orphan.endpoint) {
                 state.runtimes.push(orphan.clone());
@@ -689,9 +752,37 @@ impl ColabManager {
                     CachedProxy { url: remote.proxy_url.clone(), token: remote.proxy_token.clone() },
                 );
             }
-            rt.workers.retain(|w| live_names.contains(w.as_str()));
+            let mut finished_workers: Vec<String> = Vec::new();
+            rt.workers.retain(|w| {
+                let alive = live_names.contains(w.as_str());
+                if !alive && !read_only {
+                    finished_workers.push(w.clone());
+                }
+                alive
+            });
+            for w in finished_workers {
+                let duration_s = rt.worker_started_at.remove(&w).map(|s| now.saturating_sub(s)).unwrap_or(0);
+                tracing::info!(
+                    target: "runnerpoold::usage",
+                    event = "worker_finished",
+                    worker = %w,
+                    endpoint = %rt.endpoint,
+                    pool = %rt.pool,
+                    repo = %rt.repo,
+                    shape = rt.shape.as_str(),
+                    duration_s,
+                    "colab_usage"
+                );
+            }
             if !rt.workers.is_empty() {
+                if rt.busy_since.is_none() {
+                    rt.busy_since = Some(now);
+                }
                 rt.last_active_at = now;
+            } else if let Some(bs) = rt.busy_since.take() {
+                if !read_only {
+                    rt.active_s = rt.active_s.saturating_add(now.saturating_sub(bs));
+                }
             }
         }
         if state.throttled_until.is_some_and(|until| until <= now) {
@@ -778,10 +869,19 @@ impl ColabManager {
             .map(|(i, _)| i);
 
         let mut newly_assigned_endpoint: Option<String> = None;
+        let reused = chosen_idx.is_some();
         let (endpoint, proxy) = if let Some(idx) = chosen_idx {
             let ep = state.runtimes[idx].endpoint.clone();
             let proxy = inner.proxies.get(&ep).cloned().expect("checked above");
+            if state.runtimes[idx].repo.is_empty() {
+                state.runtimes[idx].repo = pool.repo.clone();
+            }
             state.runtimes[idx].workers.push(worker_name.to_string());
+            state.runtimes[idx].worker_started_at.insert(worker_name.to_string(), now);
+            state.runtimes[idx].jobs_served = state.runtimes[idx].jobs_served.saturating_add(1);
+            if state.runtimes[idx].busy_since.is_none() {
+                state.runtimes[idx].busy_since = Some(now);
+            }
             state.runtimes[idx].last_active_at = now;
             (ep, proxy)
         } else {
@@ -795,14 +895,21 @@ impl ColabManager {
             newly_assigned_endpoint = Some(assigned.endpoint.clone());
             let proxy = CachedProxy { url: assigned.proxy_url, token: assigned.proxy_token };
             inner.proxies.insert(assigned.endpoint.clone(), proxy.clone());
+            let mut worker_started_at = HashMap::new();
+            worker_started_at.insert(worker_name.to_string(), now);
             state.runtimes.push(PersistedRuntime {
                 endpoint: assigned.endpoint.clone(),
                 pool: pool.name.clone(),
+                repo: pool.repo.clone(),
                 shape,
                 created_at: now,
                 last_active_at: now,
                 max_workers,
                 workers: vec![worker_name.to_string()],
+                jobs_served: 1,
+                active_s: 0,
+                busy_since: Some(now),
+                worker_started_at,
             });
             (assigned.endpoint, proxy)
         };
@@ -825,11 +932,16 @@ impl ColabManager {
                             inner.untracked_orphans.push(PersistedRuntime {
                                 endpoint: ep.clone(),
                                 pool: pool.name.clone(),
+                                repo: pool.repo.clone(),
                                 shape,
                                 created_at: 0,
                                 last_active_at: 0,
                                 max_workers,
                                 workers: Vec::new(),
+                                jobs_served: 0,
+                                active_s: 0,
+                                busy_since: None,
+                                worker_started_at: HashMap::new(),
                             });
                         }
                         tracing::error!(
@@ -847,6 +959,30 @@ impl ColabManager {
             return Err(save_err);
         }
 
+        if !reused {
+            tracing::info!(
+                target: "runnerpoold::usage",
+                event = "runtime_assigned",
+                endpoint = %endpoint,
+                pool = %pool.name,
+                repo = %pool.repo,
+                shape = shape.as_str(),
+                rate_ccu_hr = format!("{:.4}", shape.hourly_rate_ccu()),
+                "colab_usage"
+            );
+        }
+        tracing::info!(
+            target: "runnerpoold::usage",
+            event = "worker_assigned",
+            worker = %worker_name,
+            endpoint = %endpoint,
+            pool = %pool.name,
+            repo = %pool.repo,
+            shape = shape.as_str(),
+            reused,
+            "colab_usage"
+        );
+
         Ok(ColabWorkerLease {
             endpoint,
             proxy_url: proxy.url,
@@ -861,7 +997,15 @@ impl ColabManager {
         let _inner = self.inner.lock().await;
         let mut state = self.load_state()?;
         for rt in &mut state.runtimes {
+            let before = rt.workers.len();
             rt.workers.retain(|w| w != worker_name);
+            if rt.workers.len() != before {
+                rt.worker_started_at.remove(worker_name);
+                rt.jobs_served = rt.jobs_served.saturating_sub(1);
+                if rt.workers.is_empty() {
+                    rt.busy_since = None;
+                }
+            }
         }
         self.save_state(&state)?;
         Ok(())
@@ -893,16 +1037,40 @@ impl ColabManager {
         let Some(pos) = state.runtimes.iter().position(|rt| rt.endpoint == endpoint) else {
             return Ok(false);
         };
-        state.runtimes[pos].workers.retain(|w| live_names.contains(w.as_str()));
+        let now = unix_now_secs();
+        let mut finished_workers: Vec<String> = Vec::new();
+        state.runtimes[pos].workers.retain(|w| {
+            let alive = live_names.contains(w.as_str());
+            if !alive {
+                finished_workers.push(w.clone());
+            }
+            alive
+        });
+        for w in finished_workers {
+            let duration_s =
+                state.runtimes[pos].worker_started_at.remove(&w).map(|s| now.saturating_sub(s)).unwrap_or(0);
+            tracing::info!(
+                target: "runnerpoold::usage",
+                event = "worker_finished",
+                worker = %w,
+                endpoint = %state.runtimes[pos].endpoint,
+                pool = %state.runtimes[pos].pool,
+                repo = %state.runtimes[pos].repo,
+                shape = state.runtimes[pos].shape.as_str(),
+                duration_s,
+                "colab_usage"
+            );
+        }
         if !state.runtimes[pos].workers.is_empty() {
             self.save_state(&state)?;
             return Ok(false);
         }
 
         self.client.unassign(endpoint).await?;
-        state.runtimes.remove(pos);
+        let removed = state.runtimes.remove(pos);
         inner.proxies.remove(endpoint);
         self.save_state(&state)?;
+        log_runtime_released(&removed, now, "drained");
         Ok(true)
     }
 }

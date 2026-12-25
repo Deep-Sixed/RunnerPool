@@ -1,6 +1,6 @@
 //! One reconciliation pass: observe, plan, act. And the service loop around it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use tracing::{info, warn};
@@ -8,6 +8,7 @@ use tracing::{info, warn};
 use crate::backend::{Backend, LaunchError};
 use crate::config::Config;
 use crate::forge::{Deleted, Forge, ForgeError};
+use crate::model::{Kind, WorkerName};
 use crate::reconcile::{Action, Memory, Observation, Plan, RepoState, plan};
 
 /// The current time in Unix seconds. A trait so tests can drive time.
@@ -37,6 +38,79 @@ pub struct Pass {
     pub outcomes: Vec<Outcome>,
 }
 
+#[derive(Debug, Default)]
+struct UsageObserver {
+    last_balance: Option<(f64, f64, u32)>,
+    logged_jobs: HashSet<String>,
+}
+
+impl UsageObserver {
+    fn observe(&mut self, cfg: &Config, obs: &Observation) {
+        if let Some(snap) = &obs.colab {
+            let changed = match self.last_balance {
+                None => true,
+                Some((bal, rate, count)) => {
+                    (snap.balance - bal).abs() >= 0.005
+                        || (snap.consumption_rate_hourly - rate).abs() >= 0.005
+                        || snap.total_remote_assignments != count
+                }
+            };
+            if changed {
+                self.last_balance = Some((snap.balance, snap.consumption_rate_hourly, snap.total_remote_assignments));
+                info!(
+                    target: "runnerpoold::usage",
+                    event = "balance",
+                    balance_ccu = format!("{:.4}", snap.balance),
+                    rate_ccu_hr = format!("{:.4}", snap.consumption_rate_hourly),
+                    active_assignments = snap.total_remote_assignments,
+                    owned_runtimes = snap.owned_runtimes.len(),
+                    foreign_assignments = snap.foreign_assignments,
+                    "colab_usage"
+                );
+            }
+        }
+
+        let mut active_workers: HashSet<String> = HashSet::new();
+        for (repo, state) in &obs.repos {
+            let Some(jobs) = &state.jobs else { continue };
+            for job in jobs {
+                if job.status != "in_progress" {
+                    continue;
+                }
+                let Some(runner_name) = &job.runner_name else { continue };
+                let Some(parsed) = WorkerName::parse(runner_name) else { continue };
+                let Some(pool_name) = parsed.owned_pool(&cfg.instance) else { continue };
+                let Some(pool) = cfg.pool(pool_name) else { continue };
+                active_workers.insert(runner_name.clone());
+                if !self.logged_jobs.insert(runner_name.clone()) {
+                    continue;
+                }
+                let queue_wait_s = match (job.created_at, job.started_at) {
+                    (Some(c), Some(s)) => (s - c).num_seconds().max(0),
+                    _ => -1,
+                };
+                let shape = if pool.kind == Kind::Colab { pool.colab_shape().as_str() } else { "local" };
+                let run_id = job.run_id.unwrap_or(0);
+                info!(
+                    target: "runnerpoold::usage",
+                    event = "job_started",
+                    worker = %runner_name,
+                    pool = %pool.name,
+                    repo = %repo,
+                    kind = pool.kind.as_str(),
+                    shape,
+                    run_id,
+                    queue_wait_s,
+                    "colab_usage"
+                );
+            }
+        }
+        if self.logged_jobs.len() > 256 {
+            self.logged_jobs.retain(|w| active_workers.contains(w));
+        }
+    }
+}
+
 pub struct Controller<F, B, C> {
     pub cfg: Config,
     /// One client per repository in the config.
@@ -46,12 +120,21 @@ pub struct Controller<F, B, C> {
     pub memory: Memory,
     /// Plan only; change nothing.
     pub dry_run: bool,
+    usage: UsageObserver,
 }
 
 impl<F: Forge, B: Backend, C: Clock> Controller<F, B, C> {
     /// `forges` must hold a client for every repository in [`Config::repos`].
     pub fn new(cfg: Config, forges: HashMap<String, F>, backend: B, clock: C) -> Self {
-        Controller { cfg, forges, backend, clock, memory: Memory::default(), dry_run: false }
+        Controller {
+            cfg,
+            forges,
+            backend,
+            clock,
+            memory: Memory::default(),
+            dry_run: false,
+            usage: UsageObserver::default(),
+        }
     }
 
     pub async fn observe(&self) -> Observation {
@@ -116,6 +199,9 @@ impl<F: Forge, B: Backend, C: Clock> Controller<F, B, C> {
 
     pub async fn tick(&mut self) -> Pass {
         let obs = self.observe().await;
+        if !self.dry_run {
+            self.usage.observe(&self.cfg, &obs);
+        }
         let plan = plan(&self.cfg, &obs, &mut self.memory);
         for st in &plan.pools {
             info!(
