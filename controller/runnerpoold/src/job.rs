@@ -336,6 +336,15 @@ impl Jobs {
     /// Inside the unit: gets the runtime, then becomes the helper that runs the script on it.
     /// Releasing is left to `ExecStopPost`, which runs whatever happens here.
     pub async fn exec(&self, name: &str) -> Result<i32> {
+        // systemd counts dying of SIGTERM as success, but the script never ran.
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            code = self.start(name) => code,
+            _ = terminate.recv() => Ok(143),
+        }
+    }
+
+    async fn start(&self, name: &str) -> Result<i32> {
         let mut rec = self.store.load(name)?.with_context(|| format!("no job {name}"))?;
         let before = self.client.ccu_info().await?;
         let rt = self.client.assign_runtime(&rec.nbh, rec.spec()).await?;
