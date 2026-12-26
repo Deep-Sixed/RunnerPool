@@ -162,6 +162,27 @@ pub struct AssignedRuntime {
     pub token_expires_in_seconds: u64,
 }
 
+impl AssignedRuntime {
+    fn new(endpoint: String, proxy: RuntimeProxyInfoWire) -> Result<AssignedRuntime, ColabError> {
+        if !valid_endpoint(&endpoint) {
+            return Err(ColabError::Unavailable(format!("invalid Colab endpoint {endpoint:?}")));
+        }
+        Ok(AssignedRuntime {
+            endpoint,
+            proxy_url: proxy.url,
+            proxy_token: Secret::new(proxy.token),
+            token_expires_in_seconds: proxy.token_expires_in_seconds,
+        })
+    }
+}
+
+/// What to ask Colab for. `gpu` is Colab's accelerator name, `None` for a CPU runtime.
+#[derive(Debug, Clone, Copy)]
+pub struct RuntimeSpec<'a> {
+    pub gpu: Option<&'a str>,
+    pub shape: ColabShape,
+}
+
 #[derive(Deserialize)]
 struct OAuthTokenResponse {
     access_token: String,
@@ -424,40 +445,49 @@ impl ColabClient {
     /// Requests one new CPU runtime with **zero retries**. HTTP 503 or 412 returns
     /// [`ColabError::Throttled`] so the caller trips its cooldown circuit breaker.
     pub async fn assign(&self, shape: ColabShape) -> Result<AssignedRuntime, ColabError> {
-        let nbh = make_nbh();
-        let mut url = format!("{}/tun/m/assign?nbh={nbh}&variant=DEFAULT&accelerator=NONE", self.domain);
-        if shape == ColabShape::HighMem {
-            url.push_str("&shape=hm");
-        }
-        url.push_str("&authuser=0");
+        self.assign_runtime(&make_nbh(), RuntimeSpec { gpu: None, shape }).await
+    }
 
-        let (get_status, get_text) = self.send_tunnel(reqwest::Method::GET, &url, None).await?;
-        if matches!(get_status, StatusCode::SERVICE_UNAVAILABLE | StatusCode::PRECONDITION_FAILED) {
-            return Err(ColabError::Throttled(get_status.as_u16(), truncate_snippet(&get_text, 160)));
+    fn assign_url(&self, nbh: &str, spec: RuntimeSpec<'_>) -> String {
+        let (variant, accelerator) = spec.gpu.map_or(("DEFAULT", "NONE"), |gpu| ("GPU", gpu));
+        let shape = if spec.shape == ColabShape::HighMem { "&shape=hm" } else { "" };
+        format!("{}/tun/m/assign?nbh={nbh}&variant={variant}&accelerator={accelerator}{shape}&authuser=0", self.domain)
+    }
+
+    /// The runtime already assigned to notebook id `nbh`, or else the XSRF token to request one.
+    async fn lookup(&self, url: &str) -> Result<Result<AssignedRuntime, String>, ColabError> {
+        let (status, text) = self.send_tunnel(reqwest::Method::GET, url, None).await?;
+        if matches!(status, StatusCode::SERVICE_UNAVAILABLE | StatusCode::PRECONDITION_FAILED) {
+            return Err(ColabError::Throttled(status.as_u16(), truncate_snippet(&text, 160)));
         }
-        if !get_status.is_success() {
+        if !status.is_success() {
             return Err(ColabError::Unavailable(format!(
-                "GET /tun/m/assign HTTP {get_status}: {}",
-                truncate_snippet(&get_text, 160)
+                "GET /tun/m/assign HTTP {status}: {}",
+                truncate_snippet(&text, 160)
             )));
         }
-        let get_wire: GetAssignWire = serde_json::from_str(strip_xssi(&get_text))
+        let wire: GetAssignWire = serde_json::from_str(strip_xssi(&text))
             .map_err(|e| ColabError::Unavailable(format!("parsing GET /tun/m/assign: {e}")))?;
-        if let (Some(endpoint), Some(proxy)) = (get_wire.endpoint, get_wire.runtime_proxy_info) {
-            if !valid_endpoint(&endpoint) {
-                return Err(ColabError::Unavailable(format!("invalid Colab endpoint {endpoint:?}")));
-            }
-            return Ok(AssignedRuntime {
-                endpoint,
-                proxy_url: proxy.url,
-                proxy_token: Secret::new(proxy.token),
-                token_expires_in_seconds: proxy.token_expires_in_seconds,
-            });
+        if let (Some(endpoint), Some(proxy)) = (wire.endpoint, wire.runtime_proxy_info) {
+            return AssignedRuntime::new(endpoint, proxy).map(Ok);
         }
-        let xsrf = get_wire.token.filter(|t| !t.is_empty()).ok_or_else(|| {
+        wire.token.filter(|t| !t.is_empty()).map(Err).ok_or_else(|| {
             ColabError::Unavailable("GET /tun/m/assign returned neither assignment nor XSRF token".into())
-        })?;
+        })
+    }
 
+    /// The runtime assigned to notebook id `nbh`, if there is one. Never allocates.
+    pub async fn find_runtime(&self, nbh: &str, spec: RuntimeSpec<'_>) -> Result<Option<AssignedRuntime>, ColabError> {
+        Ok(self.lookup(&self.assign_url(nbh, spec)).await?.ok())
+    }
+
+    /// Requests a runtime for notebook id `nbh`, with zero retries like [`Self::assign`].
+    pub async fn assign_runtime(&self, nbh: &str, spec: RuntimeSpec<'_>) -> Result<AssignedRuntime, ColabError> {
+        let url = self.assign_url(nbh, spec);
+        let xsrf = match self.lookup(&url).await? {
+            Ok(existing) => return Ok(existing),
+            Err(xsrf) => xsrf,
+        };
         let (post_status, post_text) = self.send_tunnel(reqwest::Method::POST, &url, Some(&xsrf)).await?;
         if matches!(post_status, StatusCode::SERVICE_UNAVAILABLE | StatusCode::PRECONDITION_FAILED) {
             return Err(ColabError::Throttled(post_status.as_u16(), truncate_snippet(&post_text, 160)));
@@ -468,17 +498,9 @@ impl ColabClient {
                 truncate_snippet(&post_text, 160)
             )));
         }
-        let post_wire: PostAssignWire = serde_json::from_str(strip_xssi(&post_text))
+        let wire: PostAssignWire = serde_json::from_str(strip_xssi(&post_text))
             .map_err(|e| ColabError::Unavailable(format!("parsing POST /tun/m/assign: {e}")))?;
-        if !valid_endpoint(&post_wire.endpoint) {
-            return Err(ColabError::Unavailable(format!("invalid Colab endpoint {:?}", post_wire.endpoint)));
-        }
-        Ok(AssignedRuntime {
-            endpoint: post_wire.endpoint,
-            proxy_url: post_wire.runtime_proxy_info.url,
-            proxy_token: Secret::new(post_wire.runtime_proxy_info.token),
-            token_expires_in_seconds: post_wire.runtime_proxy_info.token_expires_in_seconds,
-        })
+        AssignedRuntime::new(wire.endpoint, wire.runtime_proxy_info)
     }
 
     /// Terminates one Colab runtime by endpoint. Treating HTTP 404 as already unassigned

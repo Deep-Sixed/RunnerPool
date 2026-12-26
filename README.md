@@ -29,7 +29,7 @@ it for coding agents.
 | Controller | One compiled Rust binary |
 | Configuration | One simple TOML file |
 | State | Minimal local state; no external database |
-| Scheduling | Driven by the GitHub Actions queue |
+| Scheduling | Driven by the GitHub Actions queue; [standalone Colab jobs](controller/runnerpoold/README.md#standalone-colab-jobs) are optional and started by hand or by a script |
 | Container isolation | Podman |
 | MicroVM isolation | Firecracker, optional |
 | Resource management | CPU, memory and worker admission limits |

@@ -177,6 +177,22 @@ pub struct CalculatedUsage {
     pub queue_wait_s: Option<DurationStats>,
     pub by_repo_shape: Vec<RepoShapeUsage>,
     pub remaining_capacity: Vec<WorkflowCapacityEstimate>,
+    /// `runnerpoold job` runtimes. Not part of any figure above; left out under a repo filter.
+    pub standalone_jobs: Vec<StandaloneUsage>,
+    /// `total_ccu` plus the standalone jobs.
+    pub combined_ccu: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StandaloneUsage {
+    /// Colab accelerator name, or `NONE` for a CPU runtime.
+    pub gpu: String,
+    pub shape: String,
+    pub jobs: u64,
+    pub total_runtime_s: u64,
+    pub total_ccu: f64,
+    /// Jobs whose hourly rate is unknown, so their cost is missing from `total_ccu`.
+    pub unpriced_jobs: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -466,6 +482,7 @@ pub fn build_report(
     let mut window_balance_end: Option<f64> = None;
 
     let mut buckets: BTreeMap<(String, String), BucketAccum> = BTreeMap::new();
+    let mut standalone: BTreeMap<(String, String), StandaloneUsage> = BTreeMap::new();
     let mut structured_endpoints: HashSet<String> = HashSet::new();
     let mut structured_workers_assigned: HashSet<String> = HashSet::new();
     let mut structured_runtimes: u64 = 0;
@@ -644,6 +661,29 @@ pub fn build_report(
                             }
                         }
                     }
+                }
+                // A job belongs to no repository.
+                "job_released" if query.repo_filter.is_none() => {
+                    let gpu = kv.get("gpu").cloned().unwrap_or_default();
+                    let shape = kv.get("shape").and_then(|s| ColabShape::parse_str(s)).unwrap_or_default();
+                    let total_s = kv.get("total_s").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                    // GPU rates are not published per shape, so an unmeasured one stays unknown.
+                    let cost = kv
+                        .get("calc_ccu")
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .or_else(|| (gpu == "NONE").then(|| total_s as f64 / 3600.0 * shape.hourly_rate_ccu()));
+                    let row = standalone.entry((gpu.clone(), shape.as_str().into())).or_insert(StandaloneUsage {
+                        gpu,
+                        shape: shape.as_str().into(),
+                        jobs: 0,
+                        total_runtime_s: 0,
+                        total_ccu: 0.0,
+                        unpriced_jobs: 0,
+                    });
+                    row.jobs += 1;
+                    row.total_runtime_s += total_s;
+                    row.total_ccu += cost.unwrap_or(0.0);
+                    row.unpriced_jobs += u64::from(cost.is_none());
                 }
                 "runtime_released" => {
                     let ep = kv.get("endpoint").cloned().unwrap_or_default();
@@ -1001,6 +1041,10 @@ pub fn build_report(
         None
     };
 
+    let standalone_ccu: f64 = standalone.values().map(|r| r.total_ccu).sum();
+    let standalone_jobs =
+        standalone.into_values().map(|r| StandaloneUsage { total_ccu: round6(r.total_ccu), ..r }).collect();
+
     UsageReport {
         window: WindowInfo {
             label: bounds.label,
@@ -1034,6 +1078,8 @@ pub fn build_report(
             queue_wait_s: tot_wait.finish(),
             by_repo_shape,
             remaining_capacity,
+            standalone_jobs,
+            combined_ccu: round6(tot_ccu + standalone_ccu),
         },
     }
 }
@@ -1156,6 +1202,26 @@ pub fn format_text(r: &UsageReport) -> String {
             fmt_dur(wait.max_s),
             wait.count
         );
+    }
+
+    if !c.standalone_jobs.is_empty() {
+        let _ = writeln!(out, "\nStandalone Jobs (calculated, not included above):");
+        for j in &c.standalone_jobs {
+            let missing = match j.unpriced_jobs {
+                0 => String::new(),
+                n => format!("  ({n} with unknown rate, cost not counted)"),
+            };
+            let accelerator = if j.gpu == "NONE" { "CPU" } else { &j.gpu };
+            let _ = writeln!(
+                out,
+                "  {accelerator:<8} {:<8} {:>3} jobs  {:>11}  {:>9.4} CCU{missing}",
+                j.shape,
+                j.jobs,
+                fmt_dur(j.total_runtime_s),
+                j.total_ccu
+            );
+        }
+        let _ = writeln!(out, "  GitHub Actions + standalone: {:.4} CCU", c.combined_ccu);
     }
 
     if !c.by_repo_shape.is_empty() {
@@ -1359,6 +1425,38 @@ workers_per_runtime = 1
         let txt = format_text(&report);
         assert!(txt.contains("Google-Reported Account Balance"));
         assert!(txt.contains("Calculated RunnerPool Consumption"));
+    }
+
+    #[test]
+    fn standalone_jobs_are_reported_beside_the_pool_totals() {
+        let lines: Vec<String> = [
+            r#"2026-12-25T04:15:00+0000 h runnerpoold[1]: INFO colab_usage event="runtime_released" endpoint=m-s-1 pool=cb repo=Deep-Sixed/Dreaming shape="standard" total_s=3600 active_s=3600 idle_s=0 workers=1 calc_ccu="0.080000""#,
+            r#"2026-12-25T05:15:00+0000 h runnerpoold-job[2]: colab_usage event="job_released" job=runnerpool-job-1 endpoint=gpu-t4-1 gpu="T4" shape="standard" total_s=1800 rate_ccu_hr="1.2400" calc_ccu="0.620000""#,
+            r#"2026-12-25T06:15:00+0000 h runnerpoold-job[3]: colab_usage event="job_released" job=runnerpool-job-2 endpoint=gpu-t4-2 gpu="T4" shape="standard" total_s=60"#,
+            r#"2026-12-25T07:15:00+0000 h runnerpoold-job[4]: colab_usage event="job_released" job=runnerpool-job-3 endpoint=m-hm-3 gpu="NONE" shape="highmem" total_s=3600"#,
+        ]
+        .map(String::from)
+        .into();
+        let report = |repo_filter: Option<&str>| {
+            let query = UsageQuery {
+                window: UsageWindow::All,
+                unit: "u".into(),
+                repo_filter: repo_filter.map(String::from),
+                jobs_per_workflow_override: None,
+                include_live: false,
+                journal_file: None,
+            };
+            build_report(&lines, &test_cfg(), Ok(None), &query, resolve_window(&UsageWindow::All))
+        };
+        let all = report(None);
+        let c = &all.calculated;
+        assert_eq!((c.total_ccu, c.combined_ccu, c.runtimes_released), (0.08, 0.96, 1));
+        let rows: Vec<_> = c.standalone_jobs.iter().map(|j| (&*j.gpu, j.jobs, j.total_ccu, j.unpriced_jobs)).collect();
+        assert_eq!(rows, [("NONE", 1, 0.26, 0), ("T4", 2, 0.62, 1)]);
+        assert!(format_text(&all).contains("(1 with unknown rate, cost not counted)"));
+
+        let filtered = report(Some("Dreaming")).calculated;
+        assert_eq!((filtered.standalone_jobs.len(), filtered.combined_ccu), (0, 0.08));
     }
 
     #[test]

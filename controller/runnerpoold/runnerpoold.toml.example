@@ -68,6 +68,7 @@ memory_mib = 5120       # --memory=5g in the container launcher
 # Local pools absorb queued jobs first; Colab launches only for overflow demand exceeding local
 # capacity, reuses active runtimes across disposable single-job JIT runners, and unassigns
 # empty runtimes automatically. Never enable for untrusted or namespace-dependent workflows.
+# `runnerpoold job run` (standalone GPU or CPU jobs) uses this section too, without a colab pool.
 #[colab]
 #credentials_file = "/etc/runnerpool/colab-adc.json"  # root-owned 0400/0600 authorized_user JSON
 #min_compute_units = 50.0     # strictly > 0; fails closed below floor so paid entitlement stays active

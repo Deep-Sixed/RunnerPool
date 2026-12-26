@@ -70,6 +70,7 @@ assert mod.WS_KEEPALIVE_INTERVAL_S == 30.0
 for mw in (1, 2):
     code = mod.build_remote_worker_script('rp-w1', '2.339.1', 'ZmFrZQ==', mw)
     compile(code, f'<remote-{mw}>', 'exec')
+compile(mod.build_remote_job_script('ZmFrZQ==', 'a b.py', ['--x', '\x27 {}'], 2100), '<remote-job>', 'exec')
 
 srv = socket.socket()
 srv.bind(('127.0.0.1', 0))

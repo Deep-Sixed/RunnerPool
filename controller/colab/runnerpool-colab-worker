@@ -14,6 +14,9 @@ Design & security invariants:
 - Creates a fresh unprivileged Linux user (rp-w<seq>) with 0700 home/runner/tmp, shreds the
   remote .jit file before exec'ing Runner.Listener with ACTIONS_RUNNER_INPUT_JITCONFIG, and
   unconditionally wipes all processes, home files, and the Linux user on exit or SIGTERM.
+
+With RP_SCRIPT_FILE instead of RP_JIT_FILE it runs that script on a runtime of its own, for
+`runnerpoold job`, which owns the VM and its release.
 """
 
 from __future__ import annotations
@@ -35,6 +38,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from typing import TextIO
 
 CLIENT_AGENT = "colab-cli"
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -423,21 +427,78 @@ if rc != 0:
 """
 
 
+def build_remote_job_script(script_b64: str, name: str, args: list[str], self_release_s: int) -> str:
+    """Python code for a standalone job (`runnerpoold job`): run the script as its own process.
+
+    First it starts a detached process that releases this VM at a deadline, which covers the
+    host going down with nobody left to release it."""
+    self_release = (
+        f"import time; time.sleep({int(self_release_s)})\n"
+        "from google.colab import runtime\n"
+        "while True:\n"
+        "    try: runtime.unassign()\n"
+        "    except Exception as e: print(e, flush=True)\n"
+        "    time.sleep(30)\n"
+    )
+    return f"""
+import base64, codecs, os, signal, subprocess, sys, threading, warnings
+
+os.makedirs("/content", exist_ok=True)
+with open("/tmp/runnerpool-self-release.log", "w") as lf:
+    subprocess.Popen([sys.executable, "-c", {self_release!r}], start_new_session=True,
+                     stdin=subprocess.DEVNULL, stdout=lf, stderr=lf)
+path = os.path.join("/content", {name!r})
+with open(path, "wb") as f:
+    f.write(base64.b64decode({script_b64!r}))
+
+def pump(src, dst):
+    dec = codecs.getincrementaldecoder("utf-8")("replace")
+    for chunk in iter(lambda: src.read1(65536), b""):
+        dst.write(dec.decode(chunk))
+        dst.flush()
+
+proc = subprocess.Popen([sys.executable, "-u", path, *{args!r}], cwd="/content", start_new_session=True,
+                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+pumps = [threading.Thread(target=pump, args=a) for a in ((proc.stdout, sys.stdout), (proc.stderr, sys.stderr))]
+for t in pumps:
+    t.start()
+try:
+    rc = proc.wait()
+except KeyboardInterrupt:
+    os.killpg(proc.pid, signal.SIGKILL)
+    rc = proc.wait()
+for t in pumps:
+    t.join(10)
+if rc != 0:
+    warnings.simplefilter("ignore")  # IPython warns about SystemExit
+    raise SystemExit(rc if rc > 0 else 128 - rc)
+"""
+
+
+def job_main(script_file: str, colab_file: str) -> int:
+    meta = json.loads(read_and_shred_secret(colab_file))
+    with open(script_file, "rb") as f:
+        script_b64 = base64.b64encode(f.read()).decode("ascii")
+    code = build_remote_job_script(
+        script_b64, str(meta["script_name"]), [str(a) for a in meta["script_args"]], int(meta["self_release_s"])
+    )
+    return run_on_kernel(meta, code, "job", sys.stdout)
+
+
 def main() -> int:
     jit_file = os.environ.get("RP_JIT_FILE")
     colab_file = os.environ.get("RP_COLAB_FILE")
+    script_file = os.environ.get("RP_SCRIPT_FILE")
+    if script_file and colab_file:
+        return job_main(script_file, colab_file)
     if not jit_file or not colab_file:
         log("RP_JIT_FILE and RP_COLAB_FILE must be set")
         return 2
 
     jit = read_and_shred_secret(jit_file)
     meta = json.loads(read_and_shred_secret(colab_file))
-    proxy_url = str(meta["proxy_url"])
-    proxy_token = str(meta["proxy_token"])
     unix_user = str(meta["unix_user"])
     runner_version = str(meta["runner_version"])
-    endpoint = str(meta.get("endpoint", "?"))
-    worker_name = str(meta.get("worker_name", "?"))
     max_workers = int(meta.get("max_workers", 1))
 
     if not USER_RE.match(unix_user):
@@ -447,6 +508,22 @@ def main() -> int:
         log(f"refusing invalid runner_version {runner_version!r}")
         return 2
 
+    code = build_remote_worker_script(
+        unix_user=unix_user,
+        runner_version=runner_version,
+        jit_b64=base64.b64encode(jit.encode("utf-8")).decode("ascii"),
+        max_workers=max_workers,
+    )
+    del jit  # clear plaintext reference once encoded into the execute payload
+    return run_on_kernel(meta, code, unix_user, sys.stderr)
+
+
+def run_on_kernel(meta: dict, code: str, user: str, stdout: TextIO) -> int:
+    """Run `code` on a kernel of its own, relaying its output, and return its exit code."""
+    proxy_url = str(meta["proxy_url"])
+    proxy_token = str(meta["proxy_token"])
+    endpoint = str(meta.get("endpoint", "?"))
+    worker_name = str(meta.get("worker_name", "?"))
     stop_requested = False
 
     def handle_signal(signum, _frame):
@@ -497,16 +574,9 @@ def main() -> int:
                     log(f"WebSocket handshake failed on {endpoint}: {e}")
                     return 1
         assert ws is not None
-        log(f"connected worker={worker_name} endpoint={endpoint} user={unix_user} kernel={kernel_id}")
+        log(f"connected worker={worker_name} endpoint={endpoint} user={user} kernel={kernel_id}")
 
         msg_id = uuid.uuid4().hex
-        code = build_remote_worker_script(
-            unix_user=unix_user,
-            runner_version=runner_version,
-            jit_b64=base64.b64encode(jit.encode("utf-8")).decode("ascii"),
-            max_workers=max_workers,
-        )
-        del jit  # clear plaintext reference once encoded into the execute payload
         req_msg = {
             "header": {
                 "msg_id": msg_id,
@@ -536,6 +606,7 @@ def main() -> int:
         interrupted = False
         interrupt_deadline: float | None = None
         reply_status: str | None = None
+        remote_exit = 1
         got_idle = False
         last_ping = time.monotonic()
         logged_pong = False
@@ -586,19 +657,23 @@ def main() -> int:
             if mtype == "stream":
                 text = content.get("text", "")
                 if text:
-                    sys.stderr.write(text)
-                    sys.stderr.flush()
+                    out = stdout if content.get("name") == "stdout" else sys.stderr
+                    out.write(text)
+                    out.flush()
             elif mtype == "error":
                 ename = content.get("ename", "Error")
                 evalue = content.get("evalue", "")
-                log(f"remote error: {ename}: {evalue}")
+                if ename == "SystemExit" and evalue.isdigit():
+                    remote_exit = int(evalue)
+                else:
+                    log(f"remote error: {ename}: {evalue}")
                 reply_status = "error"
             elif mtype == "execute_reply":
                 reply_status = content.get("status", "error")
             elif mtype == "status" and content.get("execution_state") == "idle":
                 got_idle = True
             if got_idle and reply_status is not None:
-                exit_code = 0 if reply_status == "ok" else 1
+                exit_code = 0 if reply_status == "ok" else remote_exit
                 break
     finally:
         if ws is not None:
