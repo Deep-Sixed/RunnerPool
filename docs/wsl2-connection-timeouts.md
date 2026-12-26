@@ -75,6 +75,6 @@ Job times did not get worse ([table](../README.md#omnilinks-test-local-on-p70)).
 - One host, one day, three hours of CI. The values were chosen by judgement, not tuned.
 - Swap in use rose from 2.2 to 3.0 GB in those three hours. The cause is not known; 9.5 GB was
   still available.
-- WSL restarted later that day, before the file existed, which dropped the values. The file was then
-  applied with the program that systemd runs at boot. A restart with the file in place has not
-  been tested.
+- The values were first set by hand, and a WSL restart later that day dropped them. The file was
+  added on 2026-12-26. After P70 was restarted that day, both values were in effect: systemd had
+  loaded the file 12 seconds after WSL started.
