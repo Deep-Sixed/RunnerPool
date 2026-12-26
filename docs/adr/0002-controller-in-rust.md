@@ -1,7 +1,7 @@
 # ADR 0002: The RunnerPool controller is written in Rust
 
 **Status:** Accepted by the owner, 2026-12-19. The implementation is merged and
-has run as a service on P70 for one repository, Dreaming, since 2026-12-24
+has run as a service on P70 since 2026-12-24, for Dreaming and later also for OmniLink
 ([status](../../README.md#qualification-status)).
 
 ## Context

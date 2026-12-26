@@ -80,8 +80,8 @@ worker launches.
 | 3 | GitHub job events, ephemeral registration, just-in-time runner config | **Done**: single-use JIT runners, one label each, deleted after the job |
 | 4 | Bounded pool implementation and benchmarks | **Done** for containers (1–4 workers, [w1–w4](docs/benchmarks/)) and microVMs (single jobs, [micro-benchmarks](docs/benchmarks/)) |
 | 5 | Failure recovery, cancellation, credential lifetime, isolation, resource exhaustion | **Partly done**: cleanup, egress and credential handling verified; cancellation and controller restart verified with real jobs; a host restart during a job and exhaustion not tested |
-| 6 | Integration with existing projects | **Started**: Dreaming's CI runs on RunnerPool ([status](#qualification-status)); the only repository in production |
-| 7 | Rust controller service | **Merged**; in production on P70 for one repository, Dreaming, since 2026-12-24 ([status](#qualification-status)) |
+| 6 | Integration with existing projects | **Started**: Dreaming's CI and part of OmniLink's run on RunnerPool ([status](#qualification-status)) |
+| 7 | Rust controller service | **Merged**; in production on P70 since 2026-12-24, for Dreaming and since 2026-12-25 also for OmniLink ([status](#qualification-status)) |
 
 ## Security boundaries
 
@@ -89,10 +89,11 @@ Public-repository code must be treated as potentially untrusted. Do not execute 
 
 ## Qualification status
 
-**As of 2026-12-24.** The Rust controller runs as a systemd service on P70 and serves the CI of
-one private repository, Dreaming, with the owner's approval: at most one container worker, 3 CPUs,
-5 GiB, none kept idle. OmniLink's production CI still uses its own runner. No other repository
-is authorized.
+**As of 2026-12-26.** One Rust controller runs as a systemd service on P70 and serves two private
+repositories, Dreaming and OmniLink. Their local container workers share one budget of 3 CPUs and
+5 GiB, with none kept idle. OmniLink's worker takes `test-local` jobs (browser, sandbox and Vault
+tests) beside OmniLink's two existing runners, which stay in place. OmniLink's `test-core` jobs run
+on the controller's Colab workers ([ADR 0003](docs/adr/0003-colab-cpu-backend-feasibility.md)).
 
 | Check | Host | Status | Evidence / limitation |
 |---|---|---|---|
@@ -101,14 +102,19 @@ is authorized.
 | MicroVM lifecycle | P70 | **Passed** 2026-12-21 | Same revision and steps: one VM admitted by the memory check, online in 15 s, adopted, retired with nothing left behind. The VM was idle; admission under memory pressure was not tested. |
 | Real job in a container | Friday | **Passed** 2026-12-20 | OmniLink workflow [#50587508825](https://github.com/Deep-Sixed/OmniLink/actions/runs/50587508825), 1,171 tests, on the earlier controller from PR #5. |
 | MicroVMs | Friday | **Blocked** | AppArmor denied the required unprivileged user namespace. Its restrictions were kept. |
-| Dry run | P70 | **Passed** 2026-12-23 | Revision `e2450ea`, as for every row below: one worker planned for a real queued job, nothing started. |
+| Dry run | P70 | **Passed** 2026-12-23 | Revision `e2450ea`, as for the rows below unless they say otherwise: one worker planned for a real queued job, nothing started. |
 | Provisioning and real CI | P70 | **Passed** 2026-12-23 | Dreaming run [51424418118](https://github.com/Deep-Sixed/Dreaming/actions/runs/51424418118): worker started by the service, 145 tests, 0 skipped. The kernel limits on the container were 3 CPUs and 5 GiB. |
 | Controller restart during a job | P70 | **Passed** 2026-12-23 | `systemctl restart`, then SIGKILL: the worker process was unchanged, the controller adopted it both times, and run [51424864992](https://github.com/Deep-Sixed/Dreaming/actions/runs/51424864992) passed. |
 | Cancellation | P70 | **Passed** 2026-12-23 | During a job ([51425169156](https://github.com/Deep-Sixed/Dreaming/actions/runs/51425169156)): the worker exited by itself. Before pickup ([51446042758](https://github.com/Deep-Sixed/Dreaming/actions/runs/51446042758)): the idle worker was deregistered and stopped after the 300 s idle timeout. |
 | Start after a host restart | P70 | **Passed** 2026-12-24 | Windows restarted with no Dreaming job running. The controller was up about 50 s after boot, started by the boot task without a sign-in; run [51533830002](https://github.com/Deep-Sixed/Dreaming/actions/runs/51533830002) then passed. |
 | Multi-repository version, one repository | P70 | **Passed** 2026-12-24 | Commit `7c7106f`, serving Dreaming. A dry run planned one launch and started nothing. Run [51545415698](https://github.com/Deep-Sixed/Dreaming/actions/runs/51545415698) passed 145 tests across a controller restart and a SIGKILL. Cancelled during a job ([51546107798](https://github.com/Deep-Sixed/Dreaming/actions/runs/51546107798)) and before pickup ([51546304978](https://github.com/Deep-Sixed/Dreaming/actions/runs/51546304978)): no worker, container or registration file left. Not repeated: the host restart. |
+| OmniLink `test-local` on a test label | P70 | **Passed** 2026-12-25 | For this and the OmniLink and two-repository rows below: the later build with Colab support, revision not recorded. Runs [51734652022](https://github.com/Deep-Sixed/OmniLink/actions/runs/51734652022) and [51736398658](https://github.com/Deep-Sixed/OmniLink/actions/runs/51736398658): Python 3.12 (twice), 3.13 and 3.14, each 128 tests, 0 skipped. |
+| Two repositories sharing the budget | P70 | **Passed** 2026-12-25 | Dreaming run [51736493889](https://github.com/Deep-Sixed/Dreaming/actions/runs/51736493889) was queued while an OmniLink job held the whole budget and two more OmniLink jobs were waiting. It got the next free slot after about 11.5 min and passed; the OmniLink jobs then followed. |
+| Cancellation, OmniLink | P70 | **Passed** 2026-12-25 | During the browser tests ([51741545164](https://github.com/Deep-Sixed/OmniLink/actions/runs/51741545164)): worker gone within 20 s, no container, volume or credential file left. Before pickup: not repeated for this pool. |
+| OmniLink `test-local` on the production labels | P70 | **Passed** 2026-12-25 | Beside both existing runners ([51766909256](https://github.com/Deep-Sixed/OmniLink/actions/runs/51766909256)), then its first production job, on a push to `main` ([51767659114](https://github.com/Deep-Sixed/OmniLink/actions/runs/51767659114)). Each: 128 tests, 0 skipped. |
 | Cleanup | P70 | **Passed** | No worker unit, container or credential file left after any of these runs. |
-| Production activation | P70, Dreaming only | **Authorized** 2026-12-23 | Active since 2026-12-24. Every other repository: not authorized. |
+| Production activation, Dreaming | P70 | **Authorized** 2026-12-23 | Active since 2026-12-24. |
+| Production activation, OmniLink `test-local` | P70 | **Authorized** 2026-12-25 | Active since 2026-12-25, one local worker. |
 
 Historical P70 backend and benchmark evidence is recorded in the [Phase 1 log](docs/phase-1-log.md),
 [Phase 1E](docs/phase-1e-firecracker.md) and [benchmarks](docs/benchmarks/). They
@@ -139,15 +145,31 @@ containers for trusted CI, microVMs for untrusted or higher-risk work.
 
 - Untrusted public pull requests stay on GitHub-hosted runners until the owner decides
   otherwise.
-- Moving OmniLink's production CI onto RunnerPool needs the owner's approval.
+- Any repository other than Dreaming and OmniLink, and replacing OmniLink's two existing runners,
+  needs the owner's approval.
 - One controller can serve several repositories under a shared host budget
-  ([how](controller/runnerpoold/README.md#several-repositories)). P70 runs that version with the
-  standard launcher, for Dreaming only. Two or more repositories at once are covered by automated
-  tests only.
+  ([how](controller/runnerpoold/README.md#several-repositories)). P70 does this for two, with one
+  local worker at a time. Local workers of several repositories running at once, and three or more
+  repositories, are covered by automated tests only.
 - A host restart during an active job, and microVM workers running real jobs under this
   controller, are not yet qualified.
 - Firecracker memory admission has allowed one VM live; refusing VMs under memory pressure is
   covered only by automated tests, which do not establish safe VM capacity on a host.
+
+### OmniLink's `test-local` on P70
+
+Completed production-label jobs on 2026-12-25, from the Actions API. The fixed runner and the
+RunnerPool worker share the host and were usually busy at the same time. "After" is after the
+[memory settings](docs/wsl2-connection-timeouts.md) were applied at 13:24 UTC.
+
+| Runner | Before: jobs, mean (range) | After: jobs, mean (range) |
+|---|---|---|
+| RunnerPool worker (3 CPUs, 5 GiB) | 7, 13.3 min (12.4–15.3) | 5, 13.2 min (12.7–13.7) |
+| Fixed runner on P70 | 8, 12.2 min (11.4–12.9) | 5, 11.7 min (10.8–12.7) |
+
+All 25 passed. Six more were cancelled by newer pushes. This holds for the split `test-local` job only.
+A branch from before OmniLink split its CI asks for the same labels but runs the whole suite in one
+job. That is much slower on P70 and holds the shared budget until it ends.
 
 ## Rust controller
 
@@ -164,4 +186,5 @@ See the [`runnerpoold` operator and build notes](controller/runnerpoold/README.m
 coverage for every worker uid, among others). CI also runs `cargo fmt --check`, Clippy with
 warnings denied, and `cargo test --locked` for `controller/runnerpoold` on every push.
 
+- WSL 2 hosts, connection timeouts from fragmented memory: [docs/wsl2-connection-timeouts.md](docs/wsl2-connection-timeouts.md).
 - Phase 0, the P70 hardware and virtualization audit: [docs/phase-0-p70-audit.md](docs/phase-0-p70-audit.md).
