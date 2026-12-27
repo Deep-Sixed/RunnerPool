@@ -12,6 +12,10 @@ self-hosted GitHub Actions runner pools.
 - Reuse existing host infrastructure wherever possible. Do not introduce external databases,
   message brokers, web dashboards, additional daemons, listening network ports, distributed
   orchestration frameworks or unnecessary abstraction layers.
+- One exception for observability: `runnerpoold mcp` may serve read-only status tools over MCP on
+  stdin/stdout, as a subcommand of the existing binary that runs only while a client keeps it open
+  ([ADR 0004](docs/adr/0004-read-only-mcp-interface.md)). It must not listen on a port, start, stop or
+  change workers, run tasks, or schedule anything. Any tool that does needs explicit owner approval.
 - Prioritize correctness, security, predictable resource consumption, operational simplicity and
   maintainability over feature expansion.
 - Any proposed architectural addition must demonstrate a concrete operational requirement and

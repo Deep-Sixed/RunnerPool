@@ -186,6 +186,32 @@ struct Need<'a> {
     granted: u32,
 }
 
+/// What live workers, owned or not, hold of the host budget.
+#[derive(Debug, Default)]
+pub struct Held {
+    pub cpus: u64,
+    pub memory_mib: u64,
+    /// Workers that belong to no configured pool; they count against every pool of their kind.
+    pub foreign: HashMap<Kind, u32>,
+}
+
+/// The budget accounting [`plan`] admits workers against; also what `runnerpoold mcp` reports.
+pub fn held(cfg: &Config, units: &[Unit]) -> Held {
+    let mut h = Held::default();
+    for u in units.iter().filter(|u| u.state != UnitState::Failed) {
+        let (c, m) = match u.name.owned_pool(&cfg.instance).and_then(|n| cfg.pool(n)) {
+            Some(pool) if pool.kind == u.name.kind => (pool.cpus, pool.memory_mib),
+            _ => {
+                *h.foreign.entry(u.name.kind).or_default() += 1;
+                cfg.foreign_size(u.name.kind)
+            }
+        };
+        h.cpus += c as u64;
+        h.memory_mib += m;
+    }
+    h
+}
+
 pub fn plan(cfg: &Config, obs: &Observation, mem: &mut Memory) -> Plan {
     let mut p = Plan::default();
     let now = obs.now;
@@ -217,21 +243,7 @@ pub fn plan(cfg: &Config, obs: &Observation, mem: &mut Memory) -> Plan {
 
     // Capacity held by every live worker, owned or not.
     let live: Vec<&Unit> = units.iter().filter(|u| u.state != UnitState::Failed).collect();
-    let mut cpus_used: u64 = 0;
-    let mut mem_used: u64 = 0;
-    // Workers that belong to no configured pool; they count against every pool of their kind.
-    let mut foreign: HashMap<Kind, u32> = HashMap::new();
-    for u in &live {
-        let (c, m) = match u.name.owned_pool(&cfg.instance).and_then(|n| cfg.pool(n)) {
-            Some(pool) if pool.kind == u.name.kind => (pool.cpus, pool.memory_mib),
-            _ => {
-                *foreign.entry(u.name.kind).or_default() += 1;
-                cfg.foreign_size(u.name.kind)
-            }
-        };
-        cpus_used += c as u64;
-        mem_used += m;
-    }
+    let Held { cpus: mut cpus_used, memory_mib: mut mem_used, foreign } = held(cfg, units);
 
     let runners_of = |repo: &str| obs.repos.get(repo).and_then(|s| s.runners.as_ref());
     let jobs_of = |repo: &str| obs.repos.get(repo).and_then(|s| s.jobs.as_ref());

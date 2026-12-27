@@ -129,4 +129,9 @@ grep -q 'runnerpool-fc-runner jit "\$cpus" "\$guest_mib"' controller/runnerpool 
 # 8. Example config parses as shell.
 bash -n controller/runnerpool.conf.example && ok "runnerpool.conf.example parses" || bad "runnerpool.conf.example"
 
+# 9. The MCP interface only reads: its code calls nothing that starts, stops or changes a worker.
+if sed '/^#\[cfg(test)\]/,$d' controller/runnerpoold/src/mcp.rs controller/runnerpoold/src/status.rs |
+  grep -nE '\.(register|delete_runner|launch|stop|reset_failed|record_colab_throttle|drain_colab_runtime|tick|apply)\(|lock_(instance|host_launcher)|fs::(write|remove|create|rename)|OpenOptions'; then
+  bad "the MCP interface can change something"; else ok "the MCP interface only reads"; fi
+
 [ $fail = 0 ] && echo "all checks passed" || { echo "checks FAILED"; exit 1; }
