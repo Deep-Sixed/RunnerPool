@@ -89,11 +89,12 @@ Public-repository code must be treated as potentially untrusted. Do not execute 
 
 ## Qualification status
 
-**As of 2026-12-26.** One Rust controller runs as a systemd service on P70 and serves two private
+**As of 2026-12-27.** One Rust controller runs as a systemd service on P70 and serves two private
 repositories, Dreaming and OmniLink. Their local container workers share one budget of 3 CPUs and
 5 GiB, with none kept idle. OmniLink's worker takes `test-local` jobs (browser, sandbox and Vault
-tests) beside OmniLink's two existing runners, which stay in place. OmniLink's `test-core` jobs run
-on the controller's Colab workers ([ADR 0003](docs/adr/0003-colab-cpu-backend-feasibility.md)).
+tests). OmniLink's `test-core` jobs run on the controller's Colab workers
+([ADR 0003](docs/adr/0003-colab-cpu-backend-feasibility.md)). OmniLink's two fixed runners, on Friday
+and P70, were removed on 2026-12-27, so the controller is the only source of its self-hosted workers.
 
 | Check | Host | Status | Evidence / limitation |
 |---|---|---|---|
@@ -115,6 +116,10 @@ on the controller's Colab workers ([ADR 0003](docs/adr/0003-colab-cpu-backend-fe
 | Cleanup | P70 | **Passed** | No worker unit, container or credential file left after any of these runs. |
 | Production activation, Dreaming | P70 | **Authorized** 2026-12-23 | Active since 2026-12-24. |
 | Production activation, OmniLink `test-local` | P70 | **Authorized** 2026-12-25 | Active since 2026-12-25, one local worker. |
+| Sole source of OmniLink workers | P70 | **Passed** 2026-12-27 | After the fixed runners were removed: runs [52012966306](https://github.com/Deep-Sixed/OmniLink/actions/runs/52012966306) (attempt 2) and [52068974539](https://github.com/Deep-Sixed/OmniLink/actions/runs/52068974539). 6 `test-local` jobs on 6 local workers and 6 `test-core` jobs on 6 Colab workers, all passed. |
+| `test-local` stays off Colab | P70 | **Passed** 2026-12-27 | Same runs: for about 5 min a Colab slot was free while `test-local` jobs waited, and none moved there. Not tested: the host being down. |
+| Two repositories, local and Colab at once | P70 | **Passed** 2026-12-27 | Dreaming run [52069016327](https://github.com/Deep-Sixed/Dreaming/actions/runs/52069016327) waited 12 min, took the next local slot ahead of waiting OmniLink jobs, and passed while OmniLink jobs ran on Colab. |
+| Nothing left when the queue is empty | P70 | **Passed** 2026-12-27 | After those 13 jobs: no worker unit, container, volume or credential file, both Colab runtimes released, and a read-only pass planned no action. |
 
 Historical P70 backend and benchmark evidence is recorded in the [Phase 1 log](docs/phase-1-log.md),
 [Phase 1E](docs/phase-1e-firecracker.md) and [benchmarks](docs/benchmarks/). They
@@ -145,8 +150,8 @@ containers for trusted CI, microVMs for untrusted or higher-risk work.
 
 - Untrusted public pull requests stay on GitHub-hosted runners until the owner decides
   otherwise.
-- Any repository other than Dreaming and OmniLink, and replacing OmniLink's two existing runners,
-  needs the owner's approval.
+- Any repository other than Dreaming and OmniLink needs the owner's approval
+  ([how to add one](docs/onboarding-a-repository.md)).
 - One controller can serve several repositories under a shared host budget
   ([how](controller/runnerpoold/README.md#several-repositories)). P70 does this for two, with one
   local worker at a time. Local workers of several repositories running at once, and three or more
@@ -159,7 +164,7 @@ containers for trusted CI, microVMs for untrusted or higher-risk work.
 ### OmniLink's `test-local` on P70
 
 Completed production-label jobs on 2026-12-25, from the Actions API. The fixed runner and the
-RunnerPool worker share the host and were usually busy at the same time. "After" is after the
+RunnerPool worker shared the host and were usually busy at the same time. "After" is after the
 [memory settings](docs/wsl2-connection-timeouts.md) were applied at 13:24 UTC.
 
 | Runner | Before: jobs, mean (range) | After: jobs, mean (range) |
