@@ -1,7 +1,7 @@
 # ADR 0004: A read-only MCP interface, run on demand
 
-**Status:** Phase 1 approved by the owner, 2026-12-27, and implemented as `runnerpoold mcp`. Not yet
-qualified on P70. Phase 2 (below) is a proposal only; it needs separate approval.
+**Status:** Phase 1 approved by the owner, 2026-12-27, and implemented as `runnerpoold mcp`. Tried on
+P70 on 2027-01-01 with no worker running ([results](#trial-on-p70)). Phase 2 (below) is a proposal only; it needs separate approval.
 
 ## Context
 
@@ -70,11 +70,28 @@ Podman with Quadlet already manages persistent containers.
 
 | Target | Effect |
 |---|---|
-| Idle memory and CPU | None: no process exists between sessions. A session used 8.4 MiB (RSS) in a local test |
-| Release binary under 10 MiB | Grows by 0.34 MiB, to 8.69 MiB |
+| Idle memory and CPU | None: no process exists between sessions. An open session used about 12 MiB (RSS) on P70 |
+| Release binary under 10 MiB | Grows by 0.34 MiB, to 8.69 MiB; 8.83 MiB as built on P70 |
 | Daemons, ports, databases | 0 |
 | Dependencies | No new crate; two more features of `tokio` (`io-std`, `sync`) |
 | GitHub requests | While in use, each session costs up to as much as the service itself |
+
+## Trial on P70
+
+2027-01-01, commit `eb850ab`, run beside the live controller with its own configuration, then removed.
+
+- All seven tools answered in both protocol generations: 18 calls, no error, the slowest about 2.5 s.
+- Queues, workers and controller state agreed with the controller's log and systemd; the budget agreed
+  with the configuration, and container memory and process counts with the cgroup.
+- The journal and launcher events of one finished container worker and one finished Colab worker were
+  read correctly.
+- The GitHub token and the two Colab secrets appeared in no output. No port was opened.
+- The controller kept its process, with no restart. Its configuration, the installed binaries, the state
+  files and the set of worker units were unchanged.
+
+Not shown: a live worker's health, resource figures or logs (every queue was empty); redaction on real
+logs (those read held nothing to redact); microVM pools (none is configured there); and OmniLink as the
+MCP client (a test script was the client).
 
 ## Phase 2: disposable task execution (proposal, not approved)
 
