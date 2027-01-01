@@ -58,6 +58,10 @@ pub struct Hub {
     pub runners: Vec<GhRunner>,
     pub jobs: Vec<FakeJob>,
     pub next_id: u64,
+    /// Runs GitHub reports as `pending`, whatever their jobs say; they may have no jobs yet.
+    pub pending_runs: Vec<u64>,
+    /// Runs that move between status listings during a pass, so that every listing has them.
+    pub moving_runs: Vec<u64>,
     /// Answer HTTP 500 for this page of the runner list.
     pub fail_runners_page: Option<usize>,
     /// Answer HTTP 500 for every jobs listing.
@@ -96,7 +100,10 @@ async fn list_runners(State(h): State<FakeGitHub>, Query(q): Query<HashMap<Strin
 async fn list_runs(State(h): State<FakeGitHub>, Query(q): Query<HashMap<String, String>>) -> Response {
     let hub = h.0.lock().unwrap();
     let want = q.get("status").cloned().unwrap_or_default();
-    let mut runs: Vec<u64> = Vec::new();
+    let mut runs: Vec<u64> = hub.moving_runs.clone();
+    if want == "pending" {
+        runs.extend(&hub.pending_runs);
+    }
     for j in &hub.jobs {
         // A run is queued while any job is queued and none started; in progress otherwise,
         // until all are completed.
@@ -108,7 +115,7 @@ async fn list_runs(State(h): State<FakeGitHub>, Query(q): Query<HashMap<String, 
         } else {
             "in_progress"
         };
-        if status == want && !runs.contains(&j.run_id) {
+        if status == want && !runs.contains(&j.run_id) && !hub.pending_runs.contains(&j.run_id) {
             runs.push(j.run_id);
         }
     }
