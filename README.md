@@ -38,6 +38,7 @@ it for coding agents.
 | Dependencies | The absolute minimum |
 | Management UI | None |
 | Network services | No listening ports |
+| AI assistants | [Read-only MCP](controller/runnerpoold/README.md#read-only-mcp-interface) on stdin/stdout, run on demand |
 
 Not part of RunnerPool: Kubernetes or Kubernetes-style abstractions; Redis, PostgreSQL or
 message brokers; web dashboards; additional daemons or background services; distributed
@@ -58,7 +59,7 @@ Resource targets for the controller:
 |---|---|---|
 | Idle memory (RSS) | under 20 MiB | 10.0 MiB |
 | Average idle CPU | under 0.5 % of one logical core | 0.08 % |
-| Release binary size | under 10 MiB | 7.6 MiB |
+| Release binary size | under 10 MiB | 8.69 MiB |
 | Additional persistent daemons | 0 | 0 (`runnerpoold` itself only) |
 | Listening network ports | 0 | 0 |
 | External database dependencies | 0 | 0 |
@@ -67,7 +68,7 @@ The idle figures were measured on P70 on 2026-12-22: `run --dry-run` with 15 s p
 real GitHub API and the host's systemd, two pools, no jobs, over 180 s. CPU includes the
 `systemctl` calls it makes. The binary was the earlier test build installed there on
 2026-12-19, not current `main`; current `main` used 7.5 MiB in a local dry run without systemd.
-The size is that of a release build of `ea50e89`. In service on P70 on 2026-12-23, `e2450ea` with
+The size is that of a local release build with the MCP interface, 2026-12-27. In service on P70 on 2026-12-23, `e2450ea` with
 one pool used 7 MB of memory and 0.07 % of one core over about two hours, including several
 worker launches.
 

@@ -72,7 +72,7 @@ pub struct Systemd {
 /// the container and a stop up to 90 s for the job to end. The child is killed past it.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(180);
 
-async fn run(cmd: &mut Command, what: &str) -> Result<String> {
+pub(crate) async fn run(cmd: &mut Command, what: &str) -> Result<String> {
     let out = tokio::time::timeout(COMMAND_TIMEOUT, cmd.kill_on_drop(true).output())
         .await
         .with_context(|| format!("{what} timed out after {} s", COMMAND_TIMEOUT.as_secs()))?

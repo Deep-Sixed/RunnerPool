@@ -10,8 +10,11 @@ use runnerpoold::config::Config;
 use runnerpoold::controller::{Controller, Outcome, SystemClock};
 use runnerpoold::forge::GitHub;
 use runnerpoold::job::{Jobs, parse_gpu};
+use runnerpoold::mcp;
 use runnerpoold::model::{ColabShape, Secret};
+use runnerpoold::redact::Redactor;
 use runnerpoold::security::{lock_host_launcher, lock_instance, read_root_secret};
+use runnerpoold::status::{LocalHost, Status};
 use runnerpoold::usage::{
     UsageQuery, UsageWindow, build_report, default_unit_for_config, fetch_live_ccu, format_text, read_log_lines,
     resolve_window,
@@ -77,6 +80,12 @@ enum Cmd {
         #[command(subcommand)]
         cmd: JobCmd,
     },
+    /// Serve read-only status tools over MCP on stdin/stdout, until stdin closes.
+    Mcp {
+        /// Systemd unit of the controller (defaults to runnerpoold-<config-stem>.service).
+        #[arg(long)]
+        unit: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -132,12 +141,16 @@ fn controller(cfg: Config) -> Result<Controller<GitHub, Systemd, SystemClock>> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .with_target(false)
-        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
-        .init();
     let cli = Cli::parse();
+    let log = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_target(false);
+    if matches!(cli.cmd, Cmd::Mcp { .. }) {
+        // stdout carries the protocol and nothing else.
+        log.with_ansi(false).with_writer(std::io::stderr).init();
+    } else {
+        log.with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout())).init();
+    }
     let cfg = Config::load(&cli.config)?;
     match cli.cmd {
         Cmd::CheckConfig => {
@@ -166,6 +179,18 @@ async fn main() -> Result<()> {
                 JobCmd::List => jobs.print_list().await.map(|()| 0)?,
             };
             std::process::exit(code);
+        }
+        Cmd::Mcp { unit } => {
+            let redactor = Redactor::new([read_root_secret(&cfg.token_file)?]);
+            let host = LocalHost { controller_unit: unit.unwrap_or_else(|| default_unit_for_config(&cli.config)) };
+            let status = Status::new(controller(cfg)?, host, redactor);
+            let serving = mcp::serve(status, tokio::io::stdin(), tokio::io::stdout());
+            let served = tokio::task::LocalSet::new().run_until(serving).await;
+            if let Err(e) = &served {
+                tracing::error!(error = %e, "MCP session failed");
+            }
+            // Not a return: a read still blocked on stdin would hold the runtime open.
+            std::process::exit(served.is_err() as i32);
         }
         Cmd::Once { apply } => {
             let _locks = if apply {

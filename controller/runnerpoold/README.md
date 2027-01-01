@@ -73,11 +73,15 @@ unknown, so nothing is started or stopped until it resets.
 | `src/backend.rs` | `Backend` trait and the systemd + launcher implementation |
 | `src/colab.rs` | Optional Google Colab Tunnel API client, OAuth2 refresh, and durable runtime manager |
 | `src/job.rs` | Optional standalone Colab jobs (`runnerpoold job`) |
+| `src/mcp.rs` | `runnerpoold mcp`: the protocol on stdin and stdout |
+| `src/status.rs` | The read-only tools it offers |
+| `src/redact.rs` | Removes credentials from what they return |
 | `src/config.rs` | TOML config and its validation |
 | `src/model.rs` | Worker names, units, runners, secrets |
 | `tests/scenarios.rs` | End-to-end scenarios: fake GitHub over HTTP, simulated host |
 | `tests/multi_repo.rs` | The same with several repositories |
 | `tests/job.rs` | Standalone jobs: finding, releasing and never touching other runtimes |
+| `tests/mcp.rs` | The MCP interface: protocol, concurrency, failures, and that it only reads |
 | `tests/colab.rs` | Local-first overflow, runtime reuse/drain, CCU floor, and throttle circuit-breaker scenarios |
 
 A second job source (QuorumGit) implements `Forge`; another worker backend implements
@@ -164,6 +168,43 @@ moment the rate is unknown; a GPU job is then listed without a cost.
 Cost against the [resource targets](../../README.md#lightweight-architecture-constraint): no new
 crate, daemon, port or resident process, and nothing runs while there is no job. The release binary
 grows by 0.16 MiB, to 8.35 MiB.
+
+## Read-only MCP interface
+
+Lets an AI assistant look at this host: workers, capacity, queue and logs. It cannot start, stop or change
+anything ([ADR 0004](../../docs/adr/0004-read-only-mcp-interface.md)). The client starts it and talks to it on
+stdin and stdout; it ends when stdin closes.
+
+```bash
+sudo runnerpoold mcp
+```
+
+| Tool | Answers |
+|---|---|
+| `list_backends` | Which backends are configured, and whether Colab can be reached |
+| `list_workers` | Every worker, its state, age and job; filter by `pool` or `state` |
+| `get_pool_capacity` | Budget total, reserved and free; room per pool; memory and PIDs of all workers together |
+| `get_worker_health` | One worker's unit, registration, job and problems, or how it ended |
+| `get_worker_logs` | The last `lines` (100, at most 500) of one worker's journal, and its launcher events |
+| `get_pool_status` | Whether the service runs, and each pool's workers by state and queued jobs |
+| `get_queue_status` | Waiting jobs, the longest wait, and which limit is in the way |
+
+- **`null` means unknown, never zero.** `unknown` names what could not be read; the reason is on stderr.
+- **Answers can be one `poll_interval_s` old** (`age_s` says how old), so that asking often does not use up
+  GitHub's request limit. Each open session can still cost as much as the service itself: see
+  [GitHub API use](#github-api-use).
+- **It works whether or not the service is running**, and takes no lock.
+- **It runs as root**, because the credentials are root's. Allow the caller this one command only. For SSH,
+  in root's `authorized_keys`:
+
+  ```
+  restrict,command="/usr/local/sbin/runnerpoold mcp" ssh-ed25519 AAAA... omnilink
+  ```
+
+- **Not available:** CPU, memory and PIDs of a single worker, and the service's launch backoff and idle
+  timers. The ADR lists all limitations.
+
+If the service's unit is not named after the config file, name it with `--unit`.
 
 ## Build and test
 
