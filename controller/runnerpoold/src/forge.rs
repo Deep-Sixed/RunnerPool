@@ -3,6 +3,7 @@
 //! second implementation without touching reconciliation.
 
 use chrono::{DateTime, Utc};
+use std::collections::HashSet;
 use std::time::Duration;
 
 use reqwest::StatusCode;
@@ -173,11 +174,18 @@ impl Forge for GitHub {
 
     async fn jobs(&self) -> ForgeResult<Vec<ForgeJob>> {
         let mut jobs_out = Vec::new();
-        for status in ["queued", "in_progress"] {
+        let mut seen = HashSet::new();
+        // `pending` too: a run that replaced another in its concurrency group can keep that status
+        // with its jobs already queued. In the order a run moves through them, so that one
+        // changing status between the listings is not missed; `seen` keeps it from counting twice.
+        for status in ["pending", "queued", "in_progress"] {
             let runs = self
                 .all_pages(&format!("/actions/runs?status={status}"), |p: RunsPage| (p.total_count, p.workflow_runs))
                 .await?;
             for run in runs {
+                if !seen.insert(run.id) {
+                    continue;
+                }
                 let jobs = self
                     .all_pages(&format!("/actions/runs/{}/jobs?filter=latest", run.id), |p: JobsPage| {
                         (p.total_count, p.jobs)

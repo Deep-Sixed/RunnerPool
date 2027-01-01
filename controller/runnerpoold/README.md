@@ -57,10 +57,11 @@ token and one budget serve them all.
 
 ### GitHub API use
 
-One pass makes 3 requests per repository, plus 1 per queued or running workflow run (more past
-100 items). At the default 15 s that is 720 an hour for each repository and 240 for each active
-run. GitHub allows a user 5,000 an hour across all of their tokens. Three repositories leave room
-for about 11 active runs; `poll_interval_s = 30` halves the use. Past the limit GitHub's state is
+One pass makes 4 requests per repository (its runners, and its pending, queued and in-progress
+runs), plus 1 per such run (more past 100 items). At the default 15 s that is 960 an hour for each
+repository and 240 for each active run, for each controller that serves the repository. GitHub
+allows a user 5,000 an hour across all of their tokens. Three repositories leave room for about 8
+active runs; `poll_interval_s = 30` halves the use. Past the limit GitHub's state is
 unknown, so nothing is started or stopped until it resets.
 
 ## Layout

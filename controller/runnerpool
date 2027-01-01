@@ -183,13 +183,15 @@ spawn_vm_one() { # a single-use microVM worker (Phase 1E); label defaults to LAB
   echo "started $name"
 }
 
-queued_jobs() { # queued_jobs [LABEL] — jobs waiting for LABEL across the repo's queued/in-progress runs
+queued_jobs() { # queued_jobs [LABEL] — jobs waiting for LABEL across the repo's pending/queued/in-progress runs
   # Every page of runs and jobs; returns non-zero on any API error (rate limit, 5xx, partial
   # response) instead of a low count.
-  local n=0 id ids jobs c l=${1:-$LABEL}
-  for s in queued in_progress; do
+  local n=0 id ids jobs c seen=' ' l=${1:-$LABEL}
+  for s in pending queued in_progress; do
     ids=$(gh_pages "/actions/runs?status=$s" workflow_runs | jq -r '.workflow_runs[].id') || return 1
     for id in $ids; do
+      case "$seen" in *" $id "*) continue ;; esac  # changed status between the listings
+      seen="$seen$id "
       jobs=$(gh_pages "/actions/runs/$id/jobs?filter=latest" jobs) || return 1
       c=$(jq --arg l "$l" '[.jobs[] | select(.status=="queued" and any(.labels[]; .==$l))] | length' <<<"$jobs") || return 1
       n=$((n + c))

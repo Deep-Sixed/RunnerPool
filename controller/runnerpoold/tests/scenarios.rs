@@ -43,6 +43,36 @@ async fn one_queued_job_gets_one_worker_across_passes() {
     assert_eq!(w.gh.writes(), vec![format!("POST {name}")], "one registration, no deletes");
 }
 
+/// A push that replaces a run in progress can leave the new run `pending` with its jobs
+/// queued; nothing else would ever start a worker for them.
+#[tokio::test]
+async fn queued_jobs_of_a_pending_run_get_a_worker() {
+    let w = World::new().await;
+    let mut c = w.controller("");
+    let job = w.gh.queue(&[LABEL]);
+    w.gh.hub().pending_runs.push(5000 + job);
+    assert_eq!(launches(&c.tick().await), 1);
+}
+
+#[tokio::test]
+async fn a_pending_run_without_jobs_is_not_demand() {
+    let w = World::new().await;
+    let mut c = w.controller("");
+    w.gh.hub().pending_runs.push(5999);
+    assert!(c.tick().await.plan.actions.is_empty());
+}
+
+#[tokio::test]
+async fn a_run_that_changes_status_during_a_pass_is_counted_once() {
+    let w = World::new().await;
+    let mut c = w.controller("");
+    let job = w.gh.queue(&[LABEL]);
+    w.gh.hub().moving_runs.push(5000 + job);
+    let p = c.tick().await;
+    assert_eq!(p.plan.pools[0].queued, Some(1));
+    assert_eq!(launches(&p), 1);
+}
+
 #[tokio::test]
 async fn the_jit_config_reaches_the_launcher_and_nothing_else() {
     let w = World::new().await;
