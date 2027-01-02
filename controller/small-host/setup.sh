@@ -158,16 +158,16 @@ install_host() {
 }
 
 verify() {
-  local bad=0 out addr
+  local bad=0 out addr empty
   nft list table inet runnerpool >/dev/null || die "the outbound rules are not loaded"
   # A local listener on every address: a worker must not reach it by any of them.
   addr=$(ip -4 -o addr show scope global | awk '{sub("/.*","",$4); print $4}' | tr '\n' ' ')
-  python3 -I -m http.server 18099 --bind 0.0.0.0 --directory /var/empty >/dev/null 2>&1 &
+  empty=$(mktemp -d)
+  python3 -I -m http.server 18099 --bind 0.0.0.0 --directory "$empty" >/dev/null 2>&1 &
   local srv=$!
   # shellcheck disable=SC2064
-  trap "kill $srv 2>/dev/null || true" EXIT
-  sleep 1
-  curl -s -o /dev/null -m 5 http://127.0.0.1:18099/ || die "the test listener did not start"
+  trap "kill $srv 2>/dev/null || true; rmdir '$empty'" EXIT
+  curl -s -o /dev/null --noproxy '*' --retry 20 --retry-delay 1 --retry-connrefused http://127.0.0.1:18099/ || die "the test listener did not start"
   # The options of controller/runnerpool, with the light worker's size.
   # shellcheck disable=SC2016
   out=$(as_worker podman run --rm --name rp-verify --network slirp4netns:allow_host_loopback=false,enable_ipv6=false \
