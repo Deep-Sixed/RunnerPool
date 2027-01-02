@@ -1,0 +1,16 @@
+# Settings for controller/small-host/setup.sh, sourced as root. No secrets belong here.
+
+# First subordinate user and group ID of the worker account (65536 are used). Must not overlap
+# any range already in /etc/subuid or /etc/subgid: `setup.sh check` refuses if it does.
+SUBID_START=231072
+# Size limit of the worker account's home, which holds the images and every container's disk.
+HOME_GIB=8
+# Cap for all container workers together, on top of each worker's own limits.
+WORKERS_CPU=100%
+WORKERS_MEMORY=1280M
+# Networks the workers must not reach, besides private, Tailscale and multicast ranges and every
+# address of this host: put the provider's own subnet here. Comma-separated IPv4 CIDRs, or empty.
+DENY_CIDRS=
+# Paths to hide from the controller and its Colab supervisors, besides /home and /opt.
+# Space-separated absolute paths, or empty.
+HIDE_PATHS=

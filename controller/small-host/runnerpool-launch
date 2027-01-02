@@ -1,0 +1,13 @@
+#!/bin/sh
+# The controller's launcher on a small shared host: /usr/local/sbin/runnerpool, unchanged, with
+# - one-time secrets in a root-only directory of their own, because starting a container gives
+#   /run/runnerpool to the worker account;
+# - container work in a transient unit, so the controller itself keeps no capabilities and no
+#   view of /home.
+export RP_SECRET_DIR=/run/runnerpool-secrets
+case "${1:-}:${2:-}" in
+  launch:container|stop-local:rp-w-*)
+    exec systemd-run --quiet --wait --pipe --collect --setenv=RP_SECRET_DIR="$RP_SECRET_DIR" \
+      -p RuntimeMaxSec=150 /usr/local/sbin/runnerpool "$@" ;;
+esac
+exec /usr/local/sbin/runnerpool "$@"

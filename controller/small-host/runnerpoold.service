@@ -1,0 +1,42 @@
+# /etc/systemd/system/runnerpoold.service: the RunnerPool controller on a small shared host.
+# Workers are systemd units of their own, so stopping this leaves running jobs alone and the next
+# start adopts them. Installed disabled; see controller/small-host/README.md.
+[Unit]
+Description=RunnerPool controller
+Wants=network-online.target
+After=network-online.target runnerpool-egress.service
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/sbin/runnerpoold --config /etc/runnerpool/runnerpoold.toml check-config
+ExecStart=/usr/local/sbin/runnerpoold --config /etc/runnerpool/runnerpoold.toml run
+Restart=on-failure
+RestartSec=30
+TimeoutStopSec=300
+UMask=0077
+Environment=RUST_LOG=info
+RuntimeDirectory=runnerpoold runnerpool runnerpool-secrets
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+StateDirectory=runnerpool/colab
+StateDirectoryMode=0700
+LogsDirectory=runnerpool
+ReadWritePaths=/run/lock
+# Root only because the credentials must be root-owned; every capability is dropped.
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+InaccessiblePaths=-/opt
+CPUQuota=25%
+MemoryMax=128M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

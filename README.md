@@ -167,6 +167,8 @@ containers for trusted CI, microVMs for untrusted or higher-risk work.
   controller, are not yet qualified.
 - Firecracker memory admission has allowed one VM live; refusing VMs under memory pressure is
   covered only by automated tests, which do not establish safe VM capacity on a host.
+- [`controller/small-host/`](controller/small-host/): setup for a small shared Linux server with one
+  light container worker and Colab workers, and no microVMs.
 
 ### OmniLink's `test-local` on P70
 
