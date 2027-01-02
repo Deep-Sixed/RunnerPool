@@ -13,8 +13,11 @@ HOME_IMG=/var/lib/runnerpool/$U-home.img
 SECCOMP=/etc/gh-runner/omnilink-seccomp.json   # the path controller/runnerpool uses
 PACKAGES=(podman crun slirp4netns uidmap catatonit nftables jq bc curl ca-certificates)
 die() { echo "setup: $*" >&2; exit 1; }
-# A copied argument list, not a shell string: nothing here is expanded by a second shell.
-as_worker() { (cd / && runuser -u $U -- env XDG_RUNTIME_DIR=/run/user/$ID HOME=/home/$U "$@"); }
+# The bus address is set because a root login exports its own: with that one, Podman cannot reach the
+# worker's systemd, and runs containers without their limits after only a warning.
+as_worker() {
+  (cd / && runuser -u $U -- env XDG_RUNTIME_DIR=/run/user/$ID DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$ID/bus HOME=/home/$U "$@")
+}
 
 load_conf() {
   [ -f "$1" ] || die "no settings file: $1"
