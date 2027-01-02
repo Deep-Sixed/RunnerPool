@@ -82,7 +82,7 @@ worker launches.
 | 4 | Bounded pool implementation and benchmarks | **Done** for containers (1–4 workers, [w1–w4](docs/benchmarks/)) and microVMs (single jobs, [micro-benchmarks](docs/benchmarks/)) |
 | 5 | Failure recovery, cancellation, credential lifetime, isolation, resource exhaustion | **Partly done**: cleanup, egress and credential handling verified; cancellation and controller restart verified with real jobs; a host restart during a job and exhaustion not tested |
 | 6 | Integration with existing projects | **Started**: Dreaming's CI and part of OmniLink's run on RunnerPool ([status](#qualification-status)) |
-| 7 | Rust controller service | **Merged**; in production on P70 since 2026-12-24, for Dreaming and since 2026-12-25 also for OmniLink ([status](#qualification-status)) |
+| 7 | Rust controller service | **Merged**; in production on P70 since 2026-12-24, for Dreaming and since 2026-12-25 also for OmniLink, and on a VPS since 2026-12-27 ([status](#qualification-status)) |
 
 ## Security boundaries
 
@@ -90,11 +90,16 @@ Public-repository code must be treated as potentially untrusted. Do not execute 
 
 ## Qualification status
 
-**As of 2026-12-26.** One Rust controller runs as a systemd service on P70 and serves two private
-repositories, Dreaming and OmniLink. Their local container workers share one budget of 3 CPUs and
-5 GiB, with none kept idle. OmniLink's worker takes `test-local` jobs (browser, sandbox and Vault
-tests) beside OmniLink's two existing runners, which stay in place. OmniLink's `test-core` jobs run
-on the controller's Colab workers ([ADR 0003](docs/adr/0003-colab-cpu-backend-feasibility.md)).
+**As of 2027-01-01.** Two Rust controllers run as systemd services, each with its own pools. The one
+on P70 serves two private repositories, Dreaming and OmniLink. Their local container workers share
+one budget of 3 CPUs and 5 GiB, with none kept idle. OmniLink's worker takes `test-local` jobs (browser, sandbox and Vault
+tests). The one on a small VPS, since 2026-12-27, starts the Colab workers for OmniLink's `test-core`
+jobs ([ADR 0003](docs/adr/0003-colab-cpu-backend-feasibility.md)), so those do not need P70, and since
+2027-01-01 has one 1 CPU, 1 GiB container worker for sync-type jobs. The controllers do not
+coordinate: no label is served by both, and their `max_runtimes` add up to one more than the Colab
+plan allows, so the later of two competing requests is refused and waits out the cooldown.
+OmniLink's two fixed runners, on Friday and P70, were removed on 2026-12-27, so the controllers are
+the only source of its self-hosted workers.
 
 | Check | Host | Status | Evidence / limitation |
 |---|---|---|---|
@@ -116,6 +121,12 @@ on the controller's Colab workers ([ADR 0003](docs/adr/0003-colab-cpu-backend-fe
 | Cleanup | P70 | **Passed** | No worker unit, container or credential file left after any of these runs. |
 | Production activation, Dreaming | P70 | **Authorized** 2026-12-23 | Active since 2026-12-24. |
 | Production activation, OmniLink `test-local` | P70 | **Authorized** 2026-12-25 | Active since 2026-12-25, one local worker. |
+| Sole source of OmniLink workers | P70 | **Passed** 2026-12-27 | After the fixed runners were removed: runs [52012966306](https://github.com/Deep-Sixed/OmniLink/actions/runs/52012966306) (attempt 2) and [52068974539](https://github.com/Deep-Sixed/OmniLink/actions/runs/52068974539). 6 `test-local` jobs on 6 local workers and 6 `test-core` jobs on 6 Colab workers, all passed. |
+| `test-local` stays off Colab | P70 | **Passed** 2026-12-27 | Same runs: for about 5 min a Colab slot was free while `test-local` jobs waited, and none moved there. Not tested: the host being down. |
+| Two repositories, local and Colab at once | P70 | **Passed** 2026-12-27 | Dreaming run [52069016327](https://github.com/Deep-Sixed/Dreaming/actions/runs/52069016327) waited 12 min, took the next local slot ahead of waiting OmniLink jobs, and passed while OmniLink jobs ran on Colab. |
+| Nothing left when the queue is empty | P70 | **Passed** 2026-12-27 | After those 13 jobs: no worker unit, container, volume or credential file, both Colab runtimes released, and a read-only pass planned no action. |
+| OmniLink's Colab pool on a second controller | VPS | **Passed** 2026-12-27 | Run [52068974539](https://github.com/Deep-Sixed/OmniLink/actions/runs/52068974539) attempt 3: 3 `test-core` jobs on Colab workers started by the VPS, 3 `test-local` jobs on P70, all passed; both runtimes released. Not tested: P70 being off. |
+| Small container worker beside other services | VPS | **Passed** 2027-01-01 | Run [53198554896](https://github.com/Deep-Sixed/OmniLink/actions/runs/53198554896), without secrets: online in 10 s, job done in 32 s, memory peak 667 MiB, host ports and files unreachable from the job, nothing left behind. Not tested: a job with a secret, a host restart. |
 
 Historical P70 backend and benchmark evidence is recorded in the [Phase 1 log](docs/phase-1-log.md),
 [Phase 1E](docs/phase-1e-firecracker.md) and [benchmarks](docs/benchmarks/). They
@@ -146,8 +157,8 @@ containers for trusted CI, microVMs for untrusted or higher-risk work.
 
 - Untrusted public pull requests stay on GitHub-hosted runners until the owner decides
   otherwise.
-- Any repository other than Dreaming and OmniLink, and replacing OmniLink's two existing runners,
-  needs the owner's approval.
+- Any repository other than Dreaming and OmniLink needs the owner's approval
+  ([how to add one](docs/onboarding-a-repository.md)).
 - One controller can serve several repositories under a shared host budget
   ([how](controller/runnerpoold/README.md#several-repositories)). P70 does this for two, with one
   local worker at a time. Local workers of several repositories running at once, and three or more
@@ -160,7 +171,7 @@ containers for trusted CI, microVMs for untrusted or higher-risk work.
 ### OmniLink's `test-local` on P70
 
 Completed production-label jobs on 2026-12-25, from the Actions API. The fixed runner and the
-RunnerPool worker share the host and were usually busy at the same time. "After" is after the
+RunnerPool worker shared the host and were usually busy at the same time. "After" is after the
 [memory settings](docs/wsl2-connection-timeouts.md) were applied at 13:24 UTC.
 
 | Runner | Before: jobs, mean (range) | After: jobs, mean (range) |
