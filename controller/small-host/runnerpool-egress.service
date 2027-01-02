@@ -1,0 +1,9 @@
+[Unit]
+Description=RunnerPool worker outbound rules
+Before=network-online.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/runnerpool/egress.nft
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,7 @@
+[Unit]
+Description=RunnerPool worker clients and Colab supervisors (aggregate limit)
+[Slice]
+CPUQuota=50%
+MemoryMax=384M
+MemorySwapMax=0
+TasksMax=128

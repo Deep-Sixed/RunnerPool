@@ -1,0 +1,10 @@
+# Outbound rules for RunnerPool's container workers (uid 2002): public hosts only. Nothing on this
+# machine, by any of its addresses; no private, Tailscale or denied networks; no mail; no IPv6.
+# Owns only its own table, so it leaves the host's other firewall rules alone.
+add table inet runnerpool
+flush table inet runnerpool
+add chain inet runnerpool output { type filter hook output priority 0; policy accept; }
+add rule inet runnerpool output meta skuid 2002 fib daddr type local counter reject
+add rule inet runnerpool output meta skuid 2002 ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, @DENY@224.0.0.0/4, 240.0.0.0/4 } counter reject
+add rule inet runnerpool output meta skuid 2002 tcp dport { 25, 465, 587 } counter reject
+add rule inet runnerpool output meta skuid 2002 meta nfproto ipv6 counter reject

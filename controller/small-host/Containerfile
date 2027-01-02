@@ -1,0 +1,20 @@
+# Small RunnerPool worker for light jobs, such as repository syncs: no browser, no sandbox tools.
+FROM docker.io/library/ubuntu:24.04
+ARG RUNNER_VERSION=2.339.0
+ARG RUNNER_SHA256=f0838d46be1acab720e7d01fdb60ff7b3b5b6c763c3de9d045aadfcbbb4a1599
+ARG DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl git jq tar gzip xz-utils unzip python3 \
+      libicu74 libssl3t64 libkrb5-3 zlib1g liblttng-ust1t64 \
+    && rm -rf /var/lib/apt/lists/*
+RUN mkdir -p /opt/runner-template \
+    && curl -fsSL --retry 3 -o /tmp/runner.tar.gz \
+         "https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/actions-runner-linux-x64-${RUNNER_VERSION}.tar.gz" \
+    && echo "${RUNNER_SHA256}  /tmp/runner.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/runner.tar.gz -C /opt/runner-template \
+    && rm /tmp/runner.tar.gz
+RUN groupadd -g 1001 runner && useradd -u 1001 -g 1001 -m -s /bin/bash runner \
+    && install -d -o runner -g runner /runner
+ENV HOME=/home/runner
+USER runner
+WORKDIR /runner

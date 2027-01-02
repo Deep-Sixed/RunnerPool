@@ -134,4 +134,23 @@ if sed '/^#\[cfg(test)\]/,$d' controller/runnerpoold/src/mcp.rs controller/runne
   grep -nE '\.(register|delete_runner|launch|stop|reset_failed|record_colab_throttle|drain_colab_runtime|tick|apply)\(|lock_(instance|host_launcher)|fs::(write|remove|create|rename)|OpenOptions'; then
   bad "the MCP interface can change something"; else ok "the MCP interface only reads"; fi
 
+# 10. The small-host profile: worker uid, outbound rules, launcher paths and sandboxing agree.
+sh=controller/small-host
+grep -qx 'U=rp-worker; ID=2002; IMAGE=localhost/rp-light:2.339.0' $sh/setup.sh && ok "small host: workers are uid 2002" || bad "small host: worker uid changed"
+n=$(grep -cE '^add rule .* skuid 2002 .*reject$' $sh/egress.nft.in)
+[ "$n" -eq 4 ] && ok "small host: 4 reject rules for uid 2002" || bad "small host: $n reject rules for uid 2002, expected 4"
+for cidr in 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 @DENY@; do
+  grep -q -- "$cidr" $sh/egress.nft.in && ok "small host: egress blocks $cidr" || bad "small host: egress does not block $cidr"
+done
+if grep -vE '^#' $sh/egress.nft.in | grep -qvE '^(add|flush) (table|chain|rule) inet runnerpool'; then
+  bad "small host: egress rules touch another table"; else ok "small host: egress rules touch only their own table"; fi
+for f in runnerpoold.service rp-c.conf rp-await.conf; do
+  n=$(grep -cxE 'CapabilityBoundingSet=|NoNewPrivileges=yes|ProtectSystem=strict|ProtectHome=yes' $sh/$f)
+  [ "$n" -eq 4 ] && ok "small host: $f is sandboxed" || bad "small host: $f lost sandboxing"
+done
+if grep -vE '^[[:space:]]*#' $sh/setup.sh | grep -qE 'systemctl (enable|start|restart)[^|]*runnerpoold'; then
+  bad "small host: setup starts the controller"; else ok "small host: setup does not start the controller"; fi
+grep -q 'seccomp=/etc/gh-runner/omnilink-seccomp.json' controller/runnerpool && grep -q '^SECCOMP=/etc/gh-runner/omnilink-seccomp.json' $sh/setup.sh &&
+  ok "small host: seccomp path matches the launcher" || bad "small host: seccomp path differs from the launcher"
+
 [ $fail = 0 ] && echo "all checks passed" || { echo "checks FAILED"; exit 1; }
